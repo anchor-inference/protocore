@@ -6,6 +6,8 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+## [2.0.0b4] - 2026-11-29
+
 ### Fixed
 
 - **A tool-call budget is a budget.** Of one assistant message's calls only the
