@@ -10,8 +10,10 @@ which is the one thing it needed to learn.
 
 So the call is not dispatched. Each truncated call gets a synthetic error
 result that says, in both languages, how much it managed to emit and what
-size to chunk to, the transcript keeps that instruction, and the turn is run
-again from a rebuilt context. The count is bounded per message, because a
+size to chunk to, the transcript keeps that instruction, and the message ends
+as an ordinary one that made tool calls, so the turn is run again from a
+rebuilt context after the compaction and turn-end seams every such message
+passes. The count is bounded per message, because a
 model stuck in a "``{``, stop" loop would otherwise spend the whole run on it,
 and a clean round gives the whole count back.
 
@@ -26,7 +28,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncIterator, Callable, Sequence
-from typing import Any
+from typing import Any, Final
 
 from protocore.contracts.llm import LLMProviderError
 from protocore.contracts.turn_policy import (
@@ -52,8 +54,19 @@ ParkedAnnouncer = Callable[[Any, Any], TurnEvent]
 #: Whether the result this call left in history ends the run.
 ResultIsTerminal = Callable[[Any, str], bool]
 
-#: The end-of-turn frame between two assistant messages of the same turn.
-ToolUseStop = Callable[[Any], TurnEvent]
+#: Decide which of a message's calls may run, and hold the refusals where the
+#: dispatcher finds them. Returns the refused call ids, each with its reason.
+CallAdmission = Callable[[Any, Sequence[ToolCall]], dict[str, str]]
+
+#: Mark the message just ended as one that is asked for again, so the next one
+#: spends what is left of its per-message limit instead of starting one of its
+#: own; or take the mark off, when nothing will ask for it again.
+CarryMessageCalls = Callable[[Any], None]
+
+#: Why an admission turned a call away: it came after the per-message limit,
+#: or after what the run's tool-call budget had left.
+NOT_ADMITTED_PER_MESSAGE: Final[str] = "per_message"
+NOT_ADMITTED_BUDGET: Final[str] = "budget"
 
 #: The envelope a synthetic, never-dispatched call's error result travels in.
 RecoveryResultEvent = Callable[[Any, str, str], TurnEvent]
@@ -72,6 +85,8 @@ class TruncatedToolCallRecoveryPolicy:
     coordinates = frozenset({TurnCoordinate.tool_calls_ready})
 
     __slots__ = (
+        "_admit",
+        "_carry_message_calls",
         "_dispatch",
         "_llm_terminal",
         "_pair_orphans",
@@ -79,8 +94,8 @@ class TruncatedToolCallRecoveryPolicy:
         "_parked_event",
         "_recoveries",
         "_recovery_result_event",
+        "_release_message_calls",
         "_result_is_terminal",
-        "_tool_use_stop",
     )
 
     def __init__(
@@ -89,21 +104,25 @@ class TruncatedToolCallRecoveryPolicy:
         recoveries: RunCounter,
         llm_terminal: TerminalEmitter,
         dispatch: ToolDispatcher,
+        admit: CallAdmission,
+        carry_message_calls: CarryMessageCalls,
+        release_message_calls: CarryMessageCalls,
         park: CallParker,
         parked_event: ParkedAnnouncer,
         result_is_terminal: ResultIsTerminal,
         pair_orphans: Callable[[Any], None],
-        tool_use_stop: ToolUseStop,
         recovery_result_event: RecoveryResultEvent,
     ) -> None:
         self._recoveries = recoveries
         self._llm_terminal = llm_terminal
         self._dispatch = dispatch
+        self._admit = admit
+        self._carry_message_calls = carry_message_calls
+        self._release_message_calls = release_message_calls
         self._park = park
         self._parked_event = parked_event
         self._result_is_terminal = result_is_terminal
         self._pair_orphans = pair_orphans
-        self._tool_use_stop = tool_use_stop
         self._recovery_result_event = recovery_result_event
 
     async def apply(self, turn: TurnContext) -> AsyncIterator[TurnEvent]:
@@ -147,9 +166,15 @@ class TruncatedToolCallRecoveryPolicy:
         if turn.outcome.directive is not TurnDirective.proceed:
             return
 
-        yield self._tool_use_stop(engine)
-        turn.outcome.directive = TurnDirective.restart_turn
-        turn.outcome.rebuild_context = True
+        # The message ends like any message that made tool calls: its results
+        # are in history, and the driver hands it to the end every such message
+        # goes through — compaction, the turn-end policies and steer injection
+        # — before the next one opens and asks for the cut call again. That
+        # next message is the same fan-out asked again, and it carries the
+        # count set above rather than a limit of its own.
+        await engine.persist_snapshot()
+        turn.flags.message_closed = True
+        turn.outcome.directive = TurnDirective.end_turn
         turn.outcome.reason = "tool_call_truncated"
 
     # -- the instruction ----------------------------------------------------
@@ -200,7 +225,7 @@ class TruncatedToolCallRecoveryPolicy:
     async def _dispatch_the_rest(
         self, turn: TurnContext, truncated: Sequence[ToolCall]
     ) -> AsyncIterator[TurnEvent]:
-        """Dispatch every non-truncated call of the message, in order.
+        """Dispatch every non-truncated call of the message that is admitted, in order.
 
         The stop check is repeated before each one rather than taken once: the
         yields above, the snapshot, and each dispatch's own awaits are all gaps
@@ -219,6 +244,16 @@ class TruncatedToolCallRecoveryPolicy:
         # about, and asking it the same way in both places is what keeps the
         # two from answering it differently later.
         cut_ids = {call.id for call in truncated}
+        # The siblings are held to the same admission as the main dispatch: a
+        # message may not run more calls here than it could have run there.
+        # The calls refused are answered by the dispatcher, in this walk and in
+        # the order the model asked.
+        self._admit(engine, [c for c in turn.pending_tool_calls if c.id not in cut_ids])
+        # The message ends one way or another below — closed, or parked for a
+        # decision the run resumes from — and the one that asks for the cut
+        # call again is the same fan-out, so it spends what is left of this
+        # one's per-message limit, with the slot of the cut call itself kept.
+        self._carry_message_calls(engine)
         parked: list[Any] = []
         for call in turn.pending_tool_calls:
             if call.id in cut_ids:
@@ -236,6 +271,8 @@ class TruncatedToolCallRecoveryPolicy:
             async for event in turn.cancel_checkpoint():
                 yield event
             if turn.flags.terminal_yielded:
+                # The run is over: nothing asks for this message again.
+                self._release_message_calls(engine)
                 turn.outcome.directive = TurnDirective.end_turn
                 turn.outcome.reason = "stop_requested"
                 return
@@ -272,6 +309,9 @@ class TruncatedToolCallRecoveryPolicy:
             return
 
         if flags.terminal_tool_completed:
+            # The terminal call ends the run, so the cut call is not asked for
+            # again.
+            self._release_message_calls(engine)
             self._pair_orphans(engine)
             turn.outcome.directive = TurnDirective.end_turn
             turn.outcome.reason = "terminal_tool_completed"

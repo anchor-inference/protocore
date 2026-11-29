@@ -387,10 +387,15 @@ async def test_truncation_recovery_is_loop_bounded() -> None:
     await _run(engine)
 
     # Bounded: never dispatched the broken Write, and terminated well under the
-    # 50-turn cap (the recovery budget is 2).
+    # 50-turn cap (the recovery budget is 2). The rounds are the recovery
+    # budget, the round that exhausts it, and the wind-down it starts: once that
+    # has withdrawn the write tool, the cut call is closed rather than resumed,
+    # and the wind-down runs its own few messages to the end.
     assert write.invocations == []
     assert engine.state is LoopState.FAILED
-    assert len(llm.calls) <= rc.max_output_recovery_rounds + 3
+    assert len(llm.calls) <= (
+        rc.max_output_recovery_rounds + 1 + rc.soft_stop_max_turns
+    )
 
 
 @pytest.mark.asyncio

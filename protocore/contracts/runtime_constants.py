@@ -564,14 +564,74 @@ class LoopConstants(BaseModel):
         default=24,
         ge=0,
         description=(
-            "Most tool calls dispatched from one model message; 0 for no "
-            "limit. Calls past it are answered with an error each, so every "
+            "Most tool calls dispatched from one model message, counted over "
+            "every stream of it (a recovery that re-asks for the message, "
+            "including the re-ask of a call cut under an ordinary finish, "
+            "spends what is left, not a new limit); 0 for no limit. Calls "
+            "past it are answered with an error each, so every "
             "call still has its result, and none of them runs. A model can "
             "emit a runaway batch of identical calls — over a thousand in one "
             "message has been seen — and each would otherwise run. 24 leaves "
             "room for a genuine fan-out (reading a couple of dozen files at "
             "once) while one runaway message stays well short of the per-run "
-            "tool-call soft caps."
+            "tool-call soft caps. The refusal the model reads is "
+            "``tool_call_per_message_refusal_text``."
+        ),
+    )
+    tool_call_per_message_refusal_text: str = Field(
+        default="Not run: per-message tool call limit ({limit}) reached.",
+        description=(
+            "What a call past ``max_tool_calls_per_turn`` in one model message "
+            "is answered with. One short line, because a runaway message "
+            "carries one per refused call. The call never ran, and it is not "
+            "charged to the circuit breaker or the error streaks. ``{limit}`` "
+            "is the per-message limit, ``{tool}`` the refused tool. Empty "
+            "string restores the default. Per-tenant overridable."
+        ),
+    )
+    tool_call_budget_refusal_text: str = Field(
+        default="Not run: tool-call budget for this run is spent.",
+        description=(
+            "What a call past the run's tool-call budget "
+            "(``leader_tool_call_soft_cap`` / ``subagent_tool_call_soft_cap``) "
+            "is answered with, when the budget left in the run is smaller than "
+            "the message's batch. One short line, because a runaway message "
+            "carries one per refused call. The call never ran, and it is not "
+            "charged to the circuit breaker or the error streaks. ``{limit}`` "
+            "is the budget, ``{tool}`` the refused tool. Empty string "
+            "restores the default. Per-tenant overridable."
+        ),
+    )
+    tool_call_fan_out_cut_text: str = Field(
+        default=(
+            "Not run: {tool} was cut off by the output limit after {count} "
+            "complete tool calls in this message. Make fewer calls per "
+            "message."
+        ),
+        description=(
+            "What the call that the output limit cut is answered with, when the "
+            "message held nothing but a fan-out of tool calls (no prose, no "
+            "write that could be resumed in chunks). Such a message is not "
+            "resumed: it closes as an ordinary message, so the tool-call "
+            "budget and the wind-down are read before the next one opens. "
+            "Emitted once per cut call. ``{count}`` is the number of complete "
+            "calls the message made, ``{tool}`` the cut call's tool. Empty "
+            "string restores the default. Per-tenant overridable."
+        ),
+    )
+    tool_call_cut_alone_text: str = Field(
+        default=(
+            "Not run: {tool} was cut off by the output limit, and this run no "
+            "longer accepts calls to it. Answer with what you have."
+        ),
+        description=(
+            "What the call that the output limit cut is answered with when the "
+            "wind-down in force has withdrawn every tool its message names, "
+            "whether or not the message held other calls: there is nothing to "
+            "make fewer of, and a resume would ask for calls that are refused "
+            "again, so the message closes and the wind-down carries on. "
+            "``{tool}`` is the cut call's tool. Empty string restores the "
+            "default. Per-tenant overridable."
         ),
     )
     tool_retrieval_name_weight: float = Field(
@@ -1253,19 +1313,25 @@ class LoopConstants(BaseModel):
             "Cumulative number of tool calls the LEADER agent may dispatch in "
             "one run (NOT counting tool calls made inside subagents — those run "
             "in their own engine and are counted against "
-            "``subagent_tool_call_soft_cap`` instead). The cap is checked at the "
-            "start of each assistant turn, not before each call: once the "
-            "running total has reached it, the run enters the wind-down "
-            "(``soft_stop_enabled``) — the model is told the budget is spent, "
-            "every tool except the terminal one is REMOVED from its surface, and "
-            "it must write its answer. A call refused after that is answered "
-            "with a terminal-only error that names the tool-call budget as the "
-            "cause. The calls of the assistant message that crossed the cap "
-            "still run, so the observed total can exceed the cap by up to one "
-            "message's worth of calls (``max_tool_calls_per_turn``). With "
-            "``soft_stop_enabled`` off the cap withdraws nothing and the run "
-            "continues past it; the hard bounds are then ``max_turns_per_run`` "
-            "and ``run_max_output_tokens_budget``. 0 disables the cap. "
+            "``subagent_tool_call_soft_cap`` instead). The count is persisted "
+            "with the run, so it holds across recoveries, restarts and pods. "
+            "It is enforced at admission: of one assistant message's calls only "
+            "the first ``min(max_tool_calls_per_turn, calls left in the "
+            "budget)`` run, and every call past that is answered as not run "
+            "(``tool_call_budget_refusal_text``) without being charged to the "
+            "circuit breaker, so the run never dispatches more than the cap and "
+            "a parallel batch is trimmed to what is left. The wind-down starts "
+            "at the next assistant message: once the running total has reached "
+            "the cap (``soft_stop_enabled``) the model is told the budget is "
+            "spent, every tool except the terminal one is REMOVED from its "
+            "surface, and it must write its answer. Calls to the terminal tool, "
+            "and to the tool that seals an open artifact, are admitted during "
+            "the wind-down whatever was spent. A call refused after that "
+            "is answered with a terminal-only error that names the tool-call "
+            "budget as the cause. With ``soft_stop_enabled`` off the cap "
+            "withdraws and trims nothing and the run continues past it; the "
+            "hard bounds are then ``max_turns_per_run`` and "
+            "``run_max_output_tokens_budget``. 0 disables the cap. "
             "Per-tenant overridable."
         ),
     )
@@ -1280,9 +1346,11 @@ class LoopConstants(BaseModel):
             "terminal one the host configured for it (``expected_terminal_tool``; "
             "a subagent with none keeps no tools) and it must answer from what "
             "it has. "
-            "The calls of the message that crossed the cap still run. Separate "
-            "from ``leader_tool_call_soft_cap`` so subagent budgets are tuned "
-            "independently. 0 disables. Per-tenant overridable."
+            "Enforced at admission, like the leader's: only as many of a "
+            "message's calls run as the budget has left, and the rest are "
+            "answered as not run. Separate from ``leader_tool_call_soft_cap`` "
+            "so subagent budgets are tuned independently. 0 disables. "
+            "Per-tenant overridable."
         ),
     )
     soft_stop_enabled: bool = Field(

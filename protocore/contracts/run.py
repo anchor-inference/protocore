@@ -89,12 +89,17 @@ class IRunToolErrorCounter(Protocol):
 class IRunRefusedCallCounter(Protocol):
     """Adapter Protocol for atomic increments of a run's refused-call tally.
 
-    A call the run's wind-down turned away never reached a tool: nothing
-    failed, the tool was withdrawn. It is therefore NOT a tool error and is not
-    counted in ``tool_errors_count`` — a host that reports a run as partial
-    when a tool failed keeps reading that count as it always did. The refusals
-    are tallied here instead, so a run whose model kept asking for withdrawn
-    tools can still be told apart from one that simply finished.
+    A call the run turned away never reached a tool: nothing failed. Two things
+    turn a call away — the wind-down, which withdrew the tool, and the
+    admission of a message's calls, which refuses the calls past the
+    per-message limit or past what the run's tool-call budget has left. It is
+    therefore NOT a tool error and is not counted in ``tool_errors_count`` — a
+    host that reports a run as partial when a tool failed keeps reading that
+    count as it always did. The refusals are tallied here instead, so a run
+    whose model kept asking for withdrawn tools, or fanned out far past the
+    limits, can be told apart from one that simply finished. The tally is of
+    refused calls, whatever refused them: one runaway message of a hundred and
+    thirty calls adds over a hundred.
 
     Implementations MUST be atomic and non-raising, like
     :class:`IRunToolErrorCounter`; the loop swallows a failure of this

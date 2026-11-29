@@ -53,7 +53,11 @@ _RESET_ON_REARM: frozenset[str] = frozenset(
         # turn's first request states its own.
         "_advertised_tool_names",
         "_discovered_when_advertised",
-        "_over_cap_tool_call_ids",
+        "_unadmitted_tool_calls",
+        # How many of the last message's calls were admitted; the next message
+        # spends a limit of its own.
+        "_message_calls_admitted",
+        "_message_calls_carried",
         # The blind calls of the last message answered with their group's
         # rules; the next message decides its own.
         "_rules_first_tool_call_ids",

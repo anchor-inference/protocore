@@ -21,6 +21,23 @@ the cap, lands bytes, and the convergence driver can take over from there.
 Either way the siblings the model DID finish in the same message are
 dispatched: the truncation is one call's problem.
 
+**Cut while fanning out.** A message that is nothing but tool calls — no
+prose, no write that could be resumed in chunks — and that reaches the
+per-message limit before the cap cuts it is not resumed. Resuming it asks for
+the same fan-out again, with a whole new recovery count each time. It closes
+as an ordinary message instead, after the calls the run's admission lets
+through have run, so the tool-call budget and the wind-down are read before
+the next message opens. A message with prose closes the same way when none of
+its calls can run — the run's budget refused some, every sibling was refused,
+or the wind-down has withdrawn every tool it names, a message holding only the
+cut call included — since a resume would ask for them again. A write that could
+be resumed in chunks, or whose surviving body can be landed, is resumed whatever
+else the message held.
+
+Every sibling dispatched here is held to the same admission as the driver's
+own dispatch: a message may not run more calls through a recovery than it
+could have run without one.
+
 Both shapes debit the same per-message count, because they are the same
 budget being spent twice. Past it the run winds down — a model that packed an
 oversized call on every round is asked for a compact answer on a surface with
@@ -34,6 +51,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from protocore.contracts.llm import MaxOutputTokensExhausted
+from protocore.contracts.runtime_constants import override_text
 from protocore.contracts.turn_policy import (
     TurnContext,
     TurnCoordinate,
@@ -47,6 +65,7 @@ from protocore.contracts.types import (
     MessageRole,
     TextBlock,
     ToolCall,
+    ToolResultBlock,
 )
 from protocore.runtime import forced_terminal as _forced_terminal
 from protocore.runtime import soft_stop as _soft_stop
@@ -65,7 +84,10 @@ from protocore.runtime.turn_policies.sibling_walk import (
     prose_gate_just_injected,
 )
 from protocore.runtime.turn_policies.truncated_tool_call import (
+    NOT_ADMITTED_BUDGET,
+    CallAdmission,
     ParkedAnnouncer,
+    RecoveryResultEvent,
     ResultIsTerminal,
 )
 
@@ -109,8 +131,15 @@ class TruncationSalvage:
 #: A state-change event carrying a payload the policy composed itself.
 StatePayloadEvent = Callable[[Any, dict[str, Any]], TurnEvent]
 
+#: Whether the wind-down in force turns away every call of a message.
+CallsRefused = Callable[[Any, Sequence[ToolCall]], bool]
+
 #: Pin the recovery count as spent, so a wind-down cannot re-enter recovery.
 BackstopPin = Callable[[Any], None]
+
+#: Mark or unmark the message in flight as one a recovery is re-asking for, so
+#: that a run re-driven in the middle of it keeps what the message has spent.
+MessageCallsMark = Callable[[Any], None]
 
 
 class OutputCapRecoveryPolicy:
@@ -120,18 +149,23 @@ class OutputCapRecoveryPolicy:
     coordinates = frozenset({TurnCoordinate.output_truncated})
 
     __slots__ = (
+        "_admit",
         "_dispatch",
+        "_hold_message_calls",
         "_llm_terminal",
         "_pair_orphans",
         "_park",
         "_parked_event",
         "_pin_backstop",
         "_recoveries",
+        "_recovery_result_event",
+        "_release_message_calls",
         "_result_is_terminal",
         "_salvage",
         "_state_event",
         "_wind_down",
         "_wind_down_budget",
+        "_wound_down",
     )
 
     def __init__(
@@ -140,10 +174,15 @@ class OutputCapRecoveryPolicy:
         recoveries: RunCounter,
         salvage: TruncationSalvage,
         dispatch: ToolDispatcher,
+        admit: CallAdmission,
+        wound_down: CallsRefused,
+        hold_message_calls: MessageCallsMark,
+        release_message_calls: MessageCallsMark,
         park: CallParker,
         parked_event: ParkedAnnouncer,
         result_is_terminal: ResultIsTerminal,
         pair_orphans: Callable[[Any], None],
+        recovery_result_event: RecoveryResultEvent,
         wind_down: WindDownEntry,
         wind_down_budget: WindDownBudget,
         pin_backstop: BackstopPin,
@@ -153,10 +192,15 @@ class OutputCapRecoveryPolicy:
         self._recoveries = recoveries
         self._salvage = salvage
         self._dispatch = dispatch
+        self._admit = admit
+        self._wound_down = wound_down
+        self._hold_message_calls = hold_message_calls
+        self._release_message_calls = release_message_calls
         self._park = park
         self._parked_event = parked_event
         self._result_is_terminal = result_is_terminal
         self._pair_orphans = pair_orphans
+        self._recovery_result_event = recovery_result_event
         self._wind_down = wind_down
         self._wind_down_budget = wind_down_budget
         self._pin_backstop = pin_backstop
@@ -247,6 +291,13 @@ class OutputCapRecoveryPolicy:
     ) -> AsyncIterator[TurnEvent]:
         engine = turn.engine
         turn.record_partial_attempt()
+        cut_ids = {call.id for call in cut_calls}
+        siblings = [call for call in turn.pending_tool_calls if call.id not in cut_ids]
+        refused = self._admit(engine, siblings)
+        if self._is_fan_out(turn, cut_calls, siblings, refused):
+            async for event in self._close_fan_out(turn, cut_calls, siblings):
+                yield event
+            return
         if self._recoveries.read(engine) >= engine.rc.max_output_recovery_rounds:
             # The model packed an oversized call — a large list argument, say —
             # and ran out of budget on every round of trying again.
@@ -257,6 +308,9 @@ class OutputCapRecoveryPolicy:
                 yield event
             return
         round_index = self._recoveries.charge(engine)
+        # The resume that follows is this same message asked for again, so what
+        # it has spent is part of the run's state until the resume settles.
+        self._hold_message_calls(engine)
 
         salvage_jobs = self._salvageable(engine, cut_calls)
         salvaged_ids = {call.id for call, _ in salvage_jobs}
@@ -325,6 +379,127 @@ class OutputCapRecoveryPolicy:
         turn.outcome.rebuild_context = True
         turn.outcome.reason = "tool_call_truncation_recovery"
 
+    def _is_fan_out(
+        self,
+        turn: TurnContext,
+        cut_calls: Sequence[ToolCall],
+        siblings: Sequence[ToolCall],
+        refused: dict[str, str],
+    ) -> bool:
+        """Whether the cut message is a fan-out of calls and nothing more.
+
+        A message the cap cut while it was still adding calls has nothing to
+        resume: no prose, no write whose bytes could be sent in smaller pieces,
+        and either as many complete calls as one message may make or calls the
+        admission already turned away. Asking such a model to carry on from
+        where it stopped asks for more of the same. Three things close a message
+        whatever prose it had, because a resume would ask for calls that are
+        refused again: the wind-down in force has withdrawn every tool the
+        message names, the run's budget is spent (it refused calls of this
+        message), or every sibling was refused. A cut write is the exception to
+        the last two, since its surviving bytes are worth landing; the wind-down
+        is none, because a write it withdrew lands nothing.
+        """
+        engine = turn.engine
+        if self._wound_down(engine, [*siblings, *cut_calls]):
+            # Nothing in the message can run: the wind-down has withdrawn every
+            # tool it named, a message holding only the cut call included. This
+            # is asked before a cut write is spared below: a write the wind-down
+            # has withdrawn cannot be resumed in chunks or landed from its
+            # partial body, so sparing it would only burn the recovery rounds on
+            # a call that is refused again.
+            return True
+        if self._salvageable(engine, cut_calls) or any(
+            self._salvage.is_content_mutation(engine, call) for call in cut_calls
+        ):
+            # A write cut for its size is resumed in chunks whatever else the
+            # message held, and one whose body survived has bytes to land;
+            # closing would drop the part of it that survived.
+            return False
+        if any(reason == NOT_ADMITTED_BUDGET for reason in refused.values()):
+            # The budget is spent: nothing in this message can be resumed
+            # usefully, whatever prose came before the calls — every sibling a
+            # resume asked for would be refused again. The prose is already
+            # persisted by ``record_partial_attempt``.
+            return True
+        if siblings and len(refused) >= len(siblings):
+            # Nothing else in the message can run: every sibling was refused. A
+            # resume would ask for the same calls and have them refused again.
+            return True
+        if turn.text_emitted or not siblings:
+            return False
+        per_message = engine.rc.max_tool_calls_per_turn
+        return bool(refused) or (per_message > 0 and len(siblings) >= per_message)
+
+    async def _close_fan_out(
+        self,
+        turn: TurnContext,
+        cut_calls: Sequence[ToolCall],
+        siblings: Sequence[ToolCall],
+    ) -> AsyncIterator[TurnEvent]:
+        """Close a cut fan-out as an ordinary message instead of resuming it.
+
+        The calls the admission lets through run and the others are answered as
+        not run; each cut call is answered with what happened. The message
+        then ends like any message that made tool calls, so the next one opens
+        at the top of the loop: the run's tool-call budget is read before it
+        and the wind-down starts if that is spent. The recovery count is not
+        charged — nothing here is a recovery — and no resume prompt is added.
+        """
+        engine = turn.engine
+        # Asked before the siblings run: why the message closes is a fact about
+        # the message as the model sent it.
+        wound_down = self._wound_down(engine, [*siblings, *cut_calls])
+        async for event in self._dispatch_the_siblings(turn, cut_calls):
+            yield event
+        if turn.outcome.directive is not TurnDirective.proceed:
+            return
+        # A message the wind-down turned away has nothing to make fewer of,
+        # whether or not it held complete calls: the tools are gone, and the
+        # text says so. Only a fan-out the limit or the budget cut says how many
+        # calls it made.
+        text = override_text(
+            engine.rc,
+            "tool_call_cut_alone_text"
+            if wound_down or not siblings
+            else "tool_call_fan_out_cut_text",
+        ).replace("{count}", str(len(siblings)))
+        # A batch the prose gate stopped already carries its correction at the
+        # tail of the transcript; answers filed behind it would read as a
+        # batch interrupted by a question, so the wire repair pairs the rest.
+        answered = [] if prose_gate_just_injected(engine) else cut_calls
+        for call in answered:
+            message = text.replace("{tool}", call.name)
+            engine.history.append(
+                Message(
+                    role=MessageRole.tool,
+                    content_blocks=[
+                        ToolResultBlock(
+                            tool_call_id=call.id, content=message, is_error=True
+                        )
+                    ],
+                )
+            )
+            engine.forget_tool_name(call.id)
+            yield self._recovery_result_event(engine, call.id, message)
+        await engine.persist_snapshot()
+        yield self._state_event(
+            engine,
+            {
+                "from": engine.state.value,
+                "to": engine.state.value,
+                "reason": "tool_call_fan_out_closed",
+                "tools": [call.name for call in cut_calls],
+                "calls": len(siblings),
+            },
+        )
+        # The message ends here, so the next one is not a re-ask of it: an
+        # earlier resume of this message no longer lends it its count.
+        self._release_message_calls(engine)
+        turn.flags.message_closed = True
+        turn.outcome.directive = TurnDirective.end_turn
+        turn.outcome.reason = "tool_call_fan_out_closed"
+
     def _salvageable(
         self, engine: Any, cut_calls: Sequence[ToolCall]
     ) -> list[tuple[ToolCall, str]]:
@@ -360,7 +535,8 @@ class OutputCapRecoveryPolicy:
         tail one and dispatching them here preserves the order the model asked
         for. Skipping them would leave their calls unanswered, and the wire
         repair would then show the model synthetic errors for work it had
-        actually finished.
+        actually finished. Calls the admission refused are answered as not run
+        by the dispatcher, in this same walk.
         """
         engine = turn.engine
         cut_ids = {call.id for call in cut_calls}
@@ -381,6 +557,7 @@ class OutputCapRecoveryPolicy:
             async for event in turn.cancel_checkpoint():
                 yield event
             if turn.flags.terminal_yielded:
+                self._release_message_calls(engine)
                 turn.outcome.directive = TurnDirective.end_turn
                 turn.outcome.reason = "stop_requested"
                 return
@@ -400,11 +577,16 @@ class OutputCapRecoveryPolicy:
                 # corrective round carries what is left.
                 return
             if self._result_is_terminal(engine, call.id):
+                self._release_message_calls(engine)
                 turn.flags.terminal_tool_completed = True
                 turn.outcome.directive = TurnDirective.end_turn
                 turn.outcome.reason = "terminal_tool_completed"
                 return
         if parked:
+            # The message waits for a decision and is not resumed: it ends
+            # here, so what it spent is not lent to whatever the run opens
+            # after the decision. The snapshot below is taken without it.
+            self._release_message_calls(engine)
             turn.flags.approval_pending = True
             engine.transition_to(LoopState.AWAITING)
             await engine.persist_snapshot()
@@ -428,6 +610,7 @@ class OutputCapRecoveryPolicy:
             async for event in turn.cancel_checkpoint():
                 yield event
             if turn.flags.terminal_yielded:
+                self._release_message_calls(engine)
                 turn.outcome.directive = TurnDirective.end_turn
                 turn.outcome.reason = "stop_requested"
                 return
@@ -443,6 +626,7 @@ class OutputCapRecoveryPolicy:
                     continue
                 yield event
             if held is not None:
+                self._release_message_calls(engine)
                 engine.transition_to(LoopState.AWAITING)
                 await engine.persist_snapshot()
                 yield self._parked_event(engine, held)
@@ -457,6 +641,10 @@ class OutputCapRecoveryPolicy:
         self, turn: TurnContext, message: str
     ) -> AsyncIterator[TurnEvent]:
         engine = turn.engine
+        # No resume follows, so no stream is left to settle the hold an earlier
+        # round of this message set: the wind-down's message, or the run's end,
+        # is not a re-ask of it.
+        self._release_message_calls(engine)
         wound = self._wind_down(engine, cause=_soft_stop.CAUSE_OUTPUT_TOKEN_BUDGET)
         if wound:
             turn.outcome.turn_budget = self._wind_down_budget(
