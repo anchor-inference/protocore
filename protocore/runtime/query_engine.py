@@ -1668,7 +1668,7 @@ class QueryEngine:
         # one the breaker used, not whatever the cap reads as later.
         self._circuit_breaker_trip_caps: dict[str, int] = {}
 
-        # Calls the wind-down refused, by call id — the run's refused-call
+        # Calls turned away unrun, by call id — the run's refused-call
         # tally (``refused_tool_calls_count``). A set of ids rather than a bare
         # number so a call re-driven after a pod change is counted once.
         # ``_refused_calls_unreported`` is what has not yet been handed to the
@@ -1919,9 +1919,28 @@ class QueryEngine:
         # not in the list the model sees yet but will be in the next one, and
         # a later load in the message must leave room for it.
         self._discovered_when_advertised: frozenset[str] = frozenset()
-        # Calls of the current model message past ``max_tool_calls_per_turn``:
-        # answered with an error each instead of being dispatched.
-        self._over_cap_tool_call_ids: set[str] = set()
+        # Calls of the current model message that were not admitted — past
+        # ``max_tool_calls_per_turn`` or past the run's tool-call budget —
+        # mapped to why: answered with an error each instead of being
+        # dispatched.
+        self._unadmitted_tool_calls: dict[str, str] = {}
+        # How many calls the current model message has been admitted for, over
+        # every stream of it: the per-message limit is the message's, so a
+        # re-stream after a recovery spends what is left of it, not a new one.
+        self._message_calls_admitted: int = 0
+        # Set while a recovery is asking for the message again — the message
+        # that cut a call under an ordinary finish has ended and its re-ask is
+        # next, or a resume after a cut under the length cap has not settled yet
+        # — so the message entered next keeps the count above instead of
+        # starting one of its own. Consumed once by the message that opens, and
+        # cleared by every exit that leaves nothing to ask again: a steer that
+        # intervenes, a message the recovery closed, a stream that settles, a
+        # recovery that runs out (the wind-down's message or the run's end), a
+        # resume that fails at the provider (the wind-down's message or the
+        # run's end), a length-cut message that parks for a decision, and a
+        # terminal sibling or a stop that ends the run. The one exit that keeps it is the park of
+        # a call cut under an ordinary finish, whose re-ask follows the decision.
+        self._message_calls_carried: bool = False
 
     # ------------------------------------------------------------------
     # Turn boundary — shared by every entry that opens a turn
@@ -2466,7 +2485,10 @@ class QueryEngine:
 
     @property
     def refused_tool_calls_count(self) -> int:
-        """How many calls the wind-down turned away in this run.
+        """How many calls were turned away unrun in this run.
+
+        The wind-down's refusals of a withdrawn tool, and the calls admission
+        refused past the per-message limit or the run's tool-call budget.
 
         Kept apart from the tool-error count on purpose: a withdrawn tool did
         not fail, and a host that reports a run as partial when a tool failed
@@ -3417,6 +3439,11 @@ class QueryEngine:
             "tool_call_ledger": [dict(entry) for entry in self._tool_call_ledger],
             "tool_call_ledger_seq": self._tool_call_ledger_seq,
             "tool_call_ledger_truncated": self._tool_call_ledger_truncated,
+            # How many calls the message in flight has been admitted for, and
+            # whether the next message inherits it: a run re-driven on another
+            # pod between a recovery and its re-ask keeps the message's limit.
+            "message_calls_admitted": self._message_calls_admitted,
+            "message_calls_carried": self._message_calls_carried,
             # Persist the wind-down so a resumed run stays wound down. Without
             # it a cross-pod re-drive re-advertises every tool the stop removed
             # and the run carries on working past the bound it hit.
@@ -4240,6 +4267,8 @@ class QueryEngine:
         self._tool_call_ledger_truncated = bool(
             snapshot.get("tool_call_ledger_truncated", False)
         )
+        self._message_calls_admitted = int(snapshot.get("message_calls_admitted", 0))
+        self._message_calls_carried = bool(snapshot.get("message_calls_carried", False))
         restored_cause = snapshot.get("soft_stop_cause")
         self._soft_stop_cause = (
             restored_cause if isinstance(restored_cause, str) and restored_cause else None

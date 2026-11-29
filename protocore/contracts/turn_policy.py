@@ -198,6 +198,9 @@ class TurnFlags:
     terminal_yielded: bool = False
     #: Whether the forced best-effort turn after a stream failure is armed.
     backstop_armed: bool = False
+    #: Whether a policy closed the message as an ordinary one: its calls are
+    #: answered, and the next message opens at the top of the loop.
+    message_closed: bool = False
     #: Whether a dispatched call is parked at an approval gate.
     approval_pending: bool = False
     #: Whether a terminal tool ended the turn.

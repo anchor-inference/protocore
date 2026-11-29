@@ -852,6 +852,35 @@ count as the tool failing — a thousand refused copies of one search would
 otherwise trip the circuit breaker on it. More than a thousand parallel calls in
 one message has been seen in practice.
 
+The same check also holds a message to the run's tool-call budget
+(`leader_tool_call_soft_cap`, `subagent_tool_call_soft_cap`): only as many of its
+calls run as the budget has left, the rest are answered as not run, and the
+wind-down starts with the next message. The check is asked by every path that
+dispatches a message's calls, including the two recoveries for a message the
+output cap cut, so a recovery cannot run what a normal message could not: the
+per-message limit is counted over every stream of one message, including the
+re-ask of a call cut under an ordinary finish. A cut message that is only a
+fan-out of calls (whitespace ahead of them does not count as prose), or whose
+calls could not run (the budget refused some, every sibling was refused, or the
+wind-down has withdrawn every tool it names, a message holding only the cut call
+included), is not resumed; it closes like any other message, with compaction and
+the turn-end policies after it. A cut write that could be sent in chunks, or
+whose surviving body can be landed, keeps its resume whatever refused its
+siblings, except under the wind-down, which has withdrawn the write tool: there
+the message closes and nothing is landed. A message closed this way opens the
+next with a limit of its own. The re-ask of a call cut under an ordinary finish
+spends what is left of the limit, and only that re-ask does: a re-ask that finds
+the limit spent runs its first call, the one the cut left unrun, and the count
+that leaves is past the limit, so a repeated fan-out gets nothing more; a steer injected in between, or any later
+message, starts a limit of its own, as does the message a wind-down opens after
+a resume is cut until the recovery rounds run out. While a wind-down is in
+force, the first call of a message on the terminal surface is admitted whatever
+the message or the run has spent; further calls on it count like any other. The count is part of the
+run's snapshot, so a run re-driven on another pod between a cut and its resume or
+re-ask keeps it. Each refused call is answered with one short line (`tool_call_per_message_refusal_text`,
+`tool_call_budget_refusal_text`; `tool_call_fan_out_cut_text` and
+`tool_call_cut_alone_text` for a cut call), overridable per tenant.
+
 ### Why per-message clipping is discouraged
 
 `tool_retrieval_top_k` still clips the surface to the tools that best match the

@@ -6,6 +6,103 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+## [2.0.0b4] - 2026-11-29
+
+### Fixed
+
+- **A tool-call budget is a budget.** Of one assistant message's calls only the
+  first `min(max_tool_calls_per_turn, calls left in the run's budget)` run
+  (`leader_tool_call_soft_cap`, or `subagent_tool_call_soft_cap` in a
+  subagent); every call past that is answered as not run, in the order the model
+  asked, and is not charged to the circuit breaker or the error streaks. The
+  budget is the persisted tool-call ledger, so it holds across recoveries,
+  restarts and pods, and a parallel batch is trimmed to what is left. The
+  wind-down still starts at the next message; once it is in force the first
+  call of a message on the terminal surface is admitted whatever was spent,
+  against the per-message limit as well as the budget, so the run's way out is
+  never turned away for what an earlier message did; further calls on the
+  surface count like any other, so a tool there that answers "not yet" cannot be
+  fanned out without bound. The two descriptions no longer allow a
+  run to overshoot the cap by a message's worth of calls. With
+  `soft_stop_enabled` off nothing is trimmed.
+- **A message the output cap cut was dispatched without being asked.** The
+  recovery for a message cut mid-call ran every complete call the message
+  held, with neither the per-message limit nor the run's budget consulted, and
+  the budget was not read again until the next message opened — a message of a
+  hundred and more small calls ran them all. Both recoveries (the one for a cut
+  under the length cap, and the one for a call cut under an ordinary finish) now
+  take the same admission as the driver's own dispatch. The call-cut recovery
+  also no longer ends its message with a `message_stop` of its own and a restart
+  that skipped the end-of-message seam: it closes the message the way the
+  length-cut close does, so per-iteration compaction, the turn-end policies and
+  steer injection run before the cut call is asked for again. A runaway
+  fan-out with a call cut under an ordinary finish used to reach a
+  context-window failure and the reactive recovery; it is compacted first.
+- **A cut message that only fans out tool calls is not resumed.** With no
+  prose, no write that could be sent in chunks, and either the per-message limit
+  reached or calls already refused, the message closes as an ordinary one: the
+  calls the admission lets through run, the cut call is answered with what
+  happened, the recovery count is not charged and no resume prompt is added, and
+  the next message opens at the top of the loop, where the budget and the
+  wind-down are read. The turn flag `TurnFlags.message_closed` carries this
+  to the driver. The message ends through the same path every message that made
+  tool calls ends through — one `message_stop`, per-iteration compaction, the
+  turn-end policies and steer injection — so the largest batch of results in
+  a run is compacted before the next request rather than after a context-window
+  failure. Whitespace ahead of the calls does not count as prose. A message
+  is also closed whatever prose it had when no call of a resume could run: the
+  run's budget refused calls of it, or every sibling was refused, or the
+  wind-down in force has withdrawn every tool the message names, a message
+  holding only the cut call included. Resuming it would ask for calls that are
+  refused again, and a run of such messages used to end in
+  `output_length_exhausted` instead of through the wind-down. A cut write keeps
+  its resume when the cause is the budget or the siblings: one that could be
+  resumed in chunks, and one whose surviving body can be landed, whatever refused
+  its siblings — its bytes are saved and the model is never told it made too many
+  calls. It does not keep it under the wind-down: the wind-down has withdrawn the
+  write tool, so nothing can be landed, the message closes at once and the write
+  is answered as a call to a tool the run no longer accepts, where the resume
+  would have spent every recovery round on it. The wind-down is asked before the
+  write is spared. A message the wind-down closed is answered with the text for a
+  withdrawn tool (`tool_call_cut_alone_text`) whether or not it held complete
+  calls, and not with "make fewer calls". A closed message also settles the
+  recovery budget, as a message that completed does.
+- **The per-message limit is the message's, not the stream's.** A recovery that
+  re-asks for the same message — the resume after a cut under the length cap, or
+  the re-ask of a call cut under an ordinary finish — spends what is left of
+  `max_tool_calls_per_turn`; it no longer starts with a new limit. The call the
+  cut left unrun was never admitted, so a re-ask that finds the limit spent runs
+  its first call, the one the cut left unrun, alone or with what the model asks
+  next; the count that leaves is past the limit, so a model that repeats a fan-out
+  cut under an ordinary finish cannot run it again and again. The carry applies to the re-ask only. A steer that is
+  injected between the cut and its re-ask starts a limit of its own, since the
+  next message answers the user, and so does any message after the re-ask, after
+  one the length-cut close ended, and the message a wind-down opens when
+  a resume is cut until the recovery rounds run out: a mark left by an earlier
+  cut never outlives its message, whichever way the recovery ends (the resume
+  settles, the recovery is exhausted, the resume fails at the provider and the
+  run winds down, the message parks, the terminal sibling completes, the run is
+  stopped). The count and the carry-over are part of the
+  run's snapshot, so a pod change between a cut and its re-ask keeps them on
+  both recoveries, including when a call cut under an ordinary finish parked a
+  sibling for approval.
+- **A closed or trimmed message is counted.** The `turn_end` payload's
+  `tool_call_count` is the number of calls the closed message made, and calls
+  refused at admission (past the per-message limit or the run's budget) are
+  counted in `refused_tool_calls_count`; the `IRunRefusedCallCounter` contract
+  now says so.
+
+### Added
+
+- Four run constants for the texts a model reads: `tool_call_per_message_refusal_text`
+  (what the per-message refusal used to hard-code), `tool_call_budget_refusal_text`,
+  `tool_call_fan_out_cut_text` and `tool_call_cut_alone_text` (what a cut call
+  is answered with when the wind-down has withdrawn its tool, whether or not its
+  message held other calls). Each is one short English line, because a runaway message
+  carries one per refused call; placeholders are `{limit}`, `{tool}` and, for
+  `tool_call_fan_out_cut_text`, `{count}`. Overridable per tenant; an empty override means the
+  default.
+
 ## [2.0.0b3] - 2026-11-27
 
 ### Fixed

@@ -93,6 +93,7 @@ from protocore.contracts.outcome import RunCause
 from protocore.contracts.reasoning_effort import EffortRequest
 from protocore.contracts.recovery import RecoveryKind
 from protocore.contracts.run_state import RunScopedState
+from protocore.contracts.runtime_constants import override_text
 from protocore.contracts.skills import (
     ISkillStore,
     SkillBundle,
@@ -330,6 +331,8 @@ from protocore.runtime.turn_policies.terminal_tool_finish import (
     TerminalToolFinishPolicy,
 )
 from protocore.runtime.turn_policies.truncated_tool_call import (
+    NOT_ADMITTED_BUDGET,
+    NOT_ADMITTED_PER_MESSAGE,
     TruncatedToolCallRecoveryPolicy,
 )
 from protocore.runtime.untrusted_output import (
@@ -794,24 +797,6 @@ def _policy_truncation_result_event(
     )
 
 
-def _policy_tool_use_message_stop(engine: QueryEngine) -> TurnEvent:
-    """Close the assistant-message window a policy dispatched tools inside.
-
-    Carries the usage figures the ordinary between-messages frame carries, so
-    a reader cannot tell a window a policy closed from one the loop closed.
-    """
-    return TurnEvent(
-        type=EventType.MESSAGE_STOP,
-        run_id=engine.config.run_id,
-        payload={
-            "turn_id": engine.turn_id(),
-            "stop_reason": "tool_use",
-            "tokens_used": _tokens_used_payload(engine),
-            "cache_hit_rate": engine.total_usage.this_turn_cache_hit_rate(),
-        },
-    )
-
-
 def _post_tool_nudges_spent(engine: QueryEngine) -> int:
     return engine._post_tool_empty_nudge_count
 
@@ -1144,6 +1129,15 @@ async def _complete_via_terminal_tool(
     _finish_taken_over(turn)
 
 
+def _tool_call_soft_cap(engine: QueryEngine) -> int:
+    """The run's cumulative tool-call budget: the leader's, or a subagent's own."""
+    return (
+        engine.config.rc.subagent_tool_call_soft_cap
+        if engine.config.parent_run_id is not None
+        else engine.config.rc.leader_tool_call_soft_cap
+    )
+
+
 def _tool_call_budget_reached(engine: QueryEngine) -> bool:
     """True once this run has dispatched its whole cumulative tool-call budget.
 
@@ -1153,15 +1147,24 @@ def _tool_call_budget_reached(engine: QueryEngine) -> bool:
     fresh budget. The leader and each subagent run in separate engines with
     separate ledgers, so a subagent's internal calls are its own.
     """
-    cap = (
-        engine.config.rc.subagent_tool_call_soft_cap
-        if engine.config.parent_run_id is not None
-        else engine.config.rc.leader_tool_call_soft_cap
-    )
+    cap = _tool_call_soft_cap(engine)
     if cap <= 0:
         return False
     return engine._tool_call_ledger_seq >= cap
 
+
+def _tool_calls_left_in_budget(engine: QueryEngine) -> int | None:
+    """How many more calls the run's budget admits, or ``None`` for no bound.
+
+    Unbounded when the budget is off, when the wind-down is switched off (the
+    cap then withdraws nothing), and while a wind-down is already in force: its
+    surface holds the terminal tool alone, and that call has to be admitted
+    however many were made before it.
+    """
+    cap = _tool_call_soft_cap(engine)
+    if cap <= 0 or not _soft_stop.is_enabled(engine) or _soft_stop.is_armed(engine):
+        return None
+    return max(0, cap - engine._tool_call_ledger_seq)
 
 
 def _llm_history(engine: QueryEngine) -> tuple[list[Message], list[str]]:
@@ -3772,6 +3775,18 @@ async def _stream_one_assistant_message(
         # the OUTER loop iterates with the injected nudge in history (one
         # final bounded turn). Default behaviour (RC off) never sets this.
         flags.backstop_armed = False
+        flags.message_closed = False
+        # What the last message admitted does not carry over: the limit is per
+        # message, and call ids repeat from one message to the next.
+        engine._unadmitted_tool_calls = {}
+        if engine._message_calls_carried:
+            # The message the last one asked for again after a call it cut — or
+            # the one a run re-driven in the middle of a resume enters again:
+            # the same fan-out, so it spends what is left of that limit. Only
+            # one message inherits it.
+            engine._message_calls_carried = False
+        else:
+            engine._message_calls_admitted = 0
         # An inner while-loop lets us re-stream after recovery
         # for ``LLMContextWindowExceeded`` (reactive compaction),
         # ``LLMProviderError`` with configured fallback model, or
@@ -3900,6 +3915,10 @@ async def _stream_one_assistant_message(
                         current_context = await _rebuild_context_for_recovery(engine)
                     continue
                 if _turn.outcome.directive is TurnDirective.end_turn:
+                    # The message a held resume was re-streaming ends here, so
+                    # the wind-down's message (or the end of the run) does not
+                    # inherit its count.
+                    _release_message_calls(engine)
                     if flags.terminal_yielded or flags.backstop_armed:
                         if _turn.outcome.rebuild_context:
                             current_context = await _rebuild_context_for_recovery(
@@ -3937,7 +3956,9 @@ async def _stream_one_assistant_message(
                 TurnCoordinate.output_truncated,
                 pending_tool_calls=stream_result.tool_calls,
                 finish_reason=stream_result.finish_reason or "",
-                text_emitted=bool(stream_result.text_buffer),
+                # Whitespace ahead of the calls is not prose a resume could
+                # carry on from.
+                text_emitted=bool(stream_result.text_buffer.strip()),
                 reasoning_emitted=bool(stream_result.reasoning_buffer),
                 record_partial_attempt=partial(
                     _persist_partial_attempt_to_history, engine, stream_result
@@ -3960,7 +3981,11 @@ async def _stream_one_assistant_message(
                     ):
                         yield _evt
                     return
-                if flags.terminal_yielded or flags.backstop_armed:
+                if (
+                    flags.terminal_yielded
+                    or flags.backstop_armed
+                    or flags.message_closed
+                ):
                     if _turn.outcome.rebuild_context:
                         current_context = await _rebuild_context_for_recovery(engine)
                     break
@@ -3998,6 +4023,9 @@ async def _stream_one_assistant_message(
                 # the recovery stretch. A round of reasoning alone does not:
                 # re-asking after it is itself a recovery.
                 engine.recovery_budget.settle()
+            # The message settled, so a resume of it is over: what it spent is
+            # no longer lent to whatever opens next.
+            _release_message_calls(engine)
             break
 
         # The inner loop has stopped re-streaming, so this assistant message
@@ -4010,7 +4038,11 @@ async def _stream_one_assistant_message(
             {
                 "assistant_message_idx": flags.assistant_message_idx,
                 "finish_reason": stream_result.finish_reason,
-                "tool_call_count": len(pending_tool_calls),
+                "tool_call_count": len(
+                    stream_result.tool_calls
+                    if flags.message_closed
+                    else pending_tool_calls
+                ),
                 "terminal": flags.terminal_yielded,
             },
         )
@@ -4026,6 +4058,26 @@ async def _stream_one_assistant_message(
         # active. The ``flags.terminal_nudge_used`` latch already prevents
         # this from looping more than once.
         if flags.backstop_armed:
+            continue
+
+        # A message the output cap cut and a policy closed as an ordinary one:
+        # its calls are answered, so the next message opens at the top of the
+        # loop, where the run's bounds are read before it does.
+        if flags.message_closed:
+            # The provider answered with something the run acted on, which ends
+            # the recovery stretch the same way a normal completion does.
+            engine.recovery_budget.settle()
+            previous_tool_results_ready_at = time.perf_counter()
+            engine._unadmitted_tool_calls = {}
+            end = _MessageEnd(
+                max_messages=max_messages, current_context=current_context
+            )
+            async for _evt in _end_message_with_results(engine, flags, policies, end):
+                yield _evt
+            max_messages = end.max_messages
+            current_context = end.current_context
+            if end.leave:
+                return
             continue
 
         # A round that came back with nothing the run can use: reasoning and
@@ -4110,7 +4162,24 @@ async def _stream_one_assistant_message(
                     engine, flags, policies
                 ):
                     yield _evt
-            return
+                return
+            if not flags.message_closed:
+                return
+            # A call the model cut under an ordinary finish: the siblings ran
+            # and the cut calls are answered, so the message ends where every
+            # message that made tool calls ends.
+            previous_tool_results_ready_at = time.perf_counter()
+            engine._unadmitted_tool_calls = {}
+            end = _MessageEnd(
+                max_messages=max_messages, current_context=current_context
+            )
+            async for _evt in _end_message_with_results(engine, flags, policies, end):
+                yield _evt
+            max_messages = end.max_messages
+            current_context = end.current_context
+            if end.leave:
+                return
+            continue
         if _turn.outcome.directive is TurnDirective.restart_turn:
             previous_tool_results_ready_at = time.perf_counter()
             if _turn.outcome.rebuild_context:
@@ -4233,17 +4302,17 @@ async def _stream_one_assistant_message(
         # discarded.
         flags.approval_pending = False
         flags.terminal_tool_completed = False
-        # Calls past the per-message cap are not run. Each is still answered —
-        # with an error, through the ordinary serial path so it lands in the
-        # order the model asked — because a call without a result is a
-        # transcript the provider refuses.
-        engine._over_cap_tool_call_ids = _calls_over_cap(engine, pending_tool_calls)
+        # Calls past the per-message limit or the run's remaining tool-call
+        # budget are not run. Each is still answered — with an error, through
+        # the ordinary serial path so it lands in the order the model asked —
+        # because a call without a result is a transcript the provider refuses.
+        _admit_tool_calls(engine, pending_tool_calls, whole_message=True)
         # Blind calls of tools whose group has rules the run has not been given
         # are answered with the rules, and not run. Decided for the whole
         # message at once, so two calls of one such group are both held.
         engine._rules_first_tool_call_ids = calls_held_for_rules(
             engine,
-            [tc for tc in pending_tool_calls if tc.id not in engine._over_cap_tool_call_ids],
+            [tc for tc in pending_tool_calls if tc.id not in engine._unadmitted_tool_calls],
         )
         # Set True when a bounded pre-terminal self-verify turn was injected
         # at a would-be-terminal site. It breaks the dispatch loop WITHOUT
@@ -4310,7 +4379,7 @@ async def _stream_one_assistant_message(
             delegation_eligible = [False] * len(pending_tool_calls)
         # Calls answered without being run take the serial path, where the
         # answer lands in the order the model asked.
-        not_run = engine._over_cap_tool_call_ids | set(engine._rules_first_tool_call_ids)
+        not_run = set(engine._unadmitted_tool_calls) | set(engine._rules_first_tool_call_ids)
         if not_run:
             parallel_eligible = [
                 eligible and tc.id not in not_run
@@ -4916,67 +4985,106 @@ async def _stream_one_assistant_message(
 
         # ── message_stop (tool_use) — between assistant messages ────
         previous_tool_results_ready_at = time.perf_counter()
-        yield TurnEvent(
-            type=EventType.MESSAGE_STOP,
-            run_id=engine.config.run_id,
-            payload={
-                "turn_id": engine.turn_id(),
-                "stop_reason": "tool_use",
-                "tokens_used": _tokens_used_payload(engine),
-                "cache_hit_rate": engine.total_usage.this_turn_cache_hit_rate(),
-            },
-        )
-
-        # The results of the batch just dispatched are in history and the
-        # next stream is about to be built from all of it — the seam where
-        # the transcript grows, and so the seam the compaction gate sits at.
-        if engine.config.rc.compaction_per_iteration_enabled:
-            await _calibrate_near_compaction_trigger(engine)
-        _turn = _turn_at(engine, flags, TurnCoordinate.iteration_end)
-        async for _policy_evt in policies.apply(_turn):
-            yield _policy_evt
-        max_messages = _turn_budget_after(_turn.outcome, max_messages, flags)
-        if _turn.outcome.directive is TurnDirective.end_turn:
+        end = _MessageEnd(max_messages=max_messages, current_context=current_context)
+        async for _evt in _end_message_with_results(engine, flags, policies, end):
+            yield _evt
+        max_messages = end.max_messages
+        current_context = end.current_context
+        if end.leave:
             return
-        if _turn.outcome.directive is TurnDirective.restart_turn:
-            if _turn.outcome.rebuild_context:
-                current_context = await _rebuild_context_for_recovery(engine)
-            continue
 
-        _turn = _turn_at(engine, flags, TurnCoordinate.turn_end, dispatched_tools=True)
-        async for _policy_evt in policies.apply(_turn):
-            yield _policy_evt
-        max_messages = _turn_budget_after(_turn.outcome, max_messages, flags)
-        if _turn.outcome.directive is TurnDirective.end_turn:
-            return
-        if _turn.outcome.directive is TurnDirective.restart_turn:
-            if _turn.outcome.rebuild_context:
-                current_context = await _rebuild_context_for_recovery(engine)
-            continue
 
-        # ── Build next context (tool_results now in history) ────────
-        await _reload_live_control(engine)
-        async for _bg_evt in _background_wake_events(engine):
-            yield _bg_evt
-        steer_evt = _inject_steer_into_history(engine)
-        if steer_evt is not None:
-            yield steer_evt
-            await _persist_live_control(engine)
-        tool_defs = build_tool_surface(engine)
-        next_history, _ = _llm_history(engine)
-        # Reuse the run's once-built skill catalog (NOT rebuilt per iteration —
-        # a per-turn rebuild would bust the cached system-prompt prefix).
-        current_context = engine.context_manager.build_context(
-            history=next_history,
-            tools=tool_defs,
-            system_prompt_sections=engine.config.system_prompt_sections,
-            skill_index_block=await _run_catalogue_blocks(engine),
-            skills_loaded=engine._skill_loaded_bundles,
-        )
-        # The rebuilt context (above) carries the injected continue message; the
-        # forced tool_choice rides on a transient engine attr consumed by the
-        # next stream. The ``max_messages`` bump above is the only other effect.
-        # Loop iterates — opens the next assistant LLM stream.
+@dataclass
+class _MessageEnd:
+    """What the end of an assistant message that made tool calls leaves behind.
+
+    The driver owns the turn budget and the context the next stream is built
+    from; :func:`_end_message_with_results` moves them on, and says whether the
+    driver is to return instead of opening another message.
+    """
+
+    max_messages: int
+    current_context: ContextBundle
+    leave: bool = False
+
+
+async def _end_message_with_results(
+    engine: QueryEngine,
+    flags: TurnFlags,
+    policies: TurnPolicyRegistry,
+    end: _MessageEnd,
+) -> AsyncIterator[TurnEvent]:
+    """The end every assistant message that made tool calls goes through.
+
+    Its results are in history and the next stream is about to be built from
+    all of it: the seam where the transcript grows, so the one the
+    per-iteration compaction gate, the turn-end policies and the steer
+    injection sit at. A message the output cap cut and a policy closed as an
+    ordinary one ends here too — it is the message that appended the most.
+    """
+    yield TurnEvent(
+        type=EventType.MESSAGE_STOP,
+        run_id=engine.config.run_id,
+        payload={
+            "turn_id": engine.turn_id(),
+            "stop_reason": "tool_use",
+            "tokens_used": _tokens_used_payload(engine),
+            "cache_hit_rate": engine.total_usage.this_turn_cache_hit_rate(),
+        },
+    )
+
+    if engine.config.rc.compaction_per_iteration_enabled:
+        await _calibrate_near_compaction_trigger(engine)
+    _turn = _turn_at(engine, flags, TurnCoordinate.iteration_end)
+    async for _policy_evt in policies.apply(_turn):
+        yield _policy_evt
+    end.max_messages = _turn_budget_after(_turn.outcome, end.max_messages, flags)
+    if _turn.outcome.directive is TurnDirective.end_turn:
+        end.leave = True
+        return
+    if _turn.outcome.directive is TurnDirective.restart_turn:
+        if _turn.outcome.rebuild_context:
+            end.current_context = await _rebuild_context_for_recovery(engine)
+        return
+
+    _turn = _turn_at(engine, flags, TurnCoordinate.turn_end, dispatched_tools=True)
+    async for _policy_evt in policies.apply(_turn):
+        yield _policy_evt
+    end.max_messages = _turn_budget_after(_turn.outcome, end.max_messages, flags)
+    if _turn.outcome.directive is TurnDirective.end_turn:
+        end.leave = True
+        return
+    if _turn.outcome.directive is TurnDirective.restart_turn:
+        if _turn.outcome.rebuild_context:
+            end.current_context = await _rebuild_context_for_recovery(engine)
+        return
+
+    # ── Build next context (tool_results now in history) ────────
+    await _reload_live_control(engine)
+    async for _bg_evt in _background_wake_events(engine):
+        yield _bg_evt
+    steer_evt = _inject_steer_into_history(engine)
+    if steer_evt is not None:
+        yield steer_evt
+        # The next message answers the user's steer, not the call this one cut:
+        # it opens with a limit of its own.
+        _release_message_calls(engine)
+        await _persist_live_control(engine)
+    tool_defs = build_tool_surface(engine)
+    next_history, _ = _llm_history(engine)
+    # Reuse the run's once-built skill catalog (NOT rebuilt per iteration —
+    # a per-turn rebuild would bust the cached system-prompt prefix).
+    end.current_context = engine.context_manager.build_context(
+        history=next_history,
+        tools=tool_defs,
+        system_prompt_sections=engine.config.system_prompt_sections,
+        skill_index_block=await _run_catalogue_blocks(engine),
+        skills_loaded=engine._skill_loaded_bundles,
+    )
+    # The rebuilt context (above) carries the injected continue message; the
+    # forced tool_choice rides on a transient engine attr consumed by the
+    # next stream. The ``max_messages`` bump in the caller is the only other
+    # effect.
 
 
 class _StreamAttemptResult:
@@ -11683,27 +11791,144 @@ def _unload_tools_over_cap(engine: QueryEngine, *, reason: str) -> None:
         )
 
 
-def _calls_over_cap(engine: QueryEngine, calls: Sequence[ToolCall]) -> set[str]:
-    """The ids of the calls past ``max_tool_calls_per_turn``, in one model message."""
-    cap = engine.config.rc.max_tool_calls_per_turn
-    if cap <= 0 or len(calls) <= cap:
-        return set()
-    over = {tc.id for tc in calls[cap:]}
+def _calls_not_admitted(
+    engine: QueryEngine, calls: Sequence[ToolCall], *, whole_message: bool
+) -> dict[str, str]:
+    """The calls of one model message that may not run, each with the reason.
+
+    The first ``min(calls left under the per-message limit, calls left in the
+    run's budget)`` calls, in the order the model asked, are admitted; every
+    other call is answered as not run. The per-message limit is held across
+    every stream of the one message, so a recovery cannot run what the message
+    could not have run without one. The budget is the persisted ledger,
+    advanced only by dispatched calls, so the count holds across recoveries of
+    one message, restarts and pods. Every entry into dispatch asks this one
+    question.
+
+    Two things are not held to the per-message limit. A message that finds the
+    limit spent (``whole_message``: these are all the calls it made, not the
+    siblings of a cut one) and is either one call or has used exactly the limit
+    is asking again for the call a cut left unrun, which never ran, so its first
+    call is admitted: it is the one call the message is owed, whatever the
+    fan-out before it used up, and the count it leaves is past the limit, so a
+    repeated fan-out is owed nothing. And while a wind-down is in force the first
+    call on the terminal surface is admitted whatever the message spent, as it is
+    for the budget; any further call on the surface is counted like any other.
+    """
+    per_message = engine.config.rc.max_tool_calls_per_turn
+    budget_left = _tool_calls_left_in_budget(engine)
+    countable = calls
+    if _soft_stop.is_enabled(engine) and _soft_stop.is_armed(engine):
+        exempt = _soft_stop.terminal_surface(engine)
+        # One call of the surface is the run's way out and runs whatever the
+        # message spent; the rest of them are calls like any other, so a
+        # surface tool that answers "not yet" cannot be repeated without bound.
+        first_on_surface = next((call for call in calls if call.name in exempt), None)
+        countable = [call for call in calls if call is not first_on_surface]
+    admitted = len(countable)
+    reason = NOT_ADMITTED_PER_MESSAGE
+    if per_message > 0:
+        left_in_message = max(0, per_message - engine._message_calls_admitted)
+        if left_in_message == 0 and whole_message and (
+            len(calls) == 1 or engine._message_calls_admitted == per_message
+        ):
+            # The call the cut left unrun comes first in the re-ask, alone or
+            # with what the model asks next. It is owed once: the count it
+            # leaves is past the limit, so a repeated fan-out gets nothing.
+            left_in_message = 1
+        if left_in_message < admitted:
+            admitted = left_in_message
+    if budget_left is not None and budget_left < admitted:
+        admitted = budget_left
+        reason = NOT_ADMITTED_BUDGET
+    engine._message_calls_admitted += admitted
+    if admitted >= len(countable):
+        return {}
+    refused = {tc.id: reason for tc in countable[admitted:]}
     _logger.warning(
-        "DIAG query.tool_call_cap.exceeded run=%s turn=%s calls=%d cap=%d refused=%d",
+        "DIAG query.tool_call_cap.exceeded run=%s turn=%s calls=%d "
+        "per_message_cap=%d budget_left=%s refused=%d reason=%s",
         engine.config.run_id,
         engine.turn_id(),
         len(calls),
-        cap,
-        len(over),
+        per_message,
+        "none" if budget_left is None else budget_left,
+        len(refused),
+        reason,
     )
-    return over
+    return refused
+
+
+def _carry_message_calls(engine: QueryEngine) -> None:
+    """Let the next message spend what is left of this one's per-message limit.
+
+    The next message is this one asked for again after a call it cut, so it is
+    the same fan-out and starts from the count this one reached. The one call
+    the cut left unrun was never admitted: :func:`_calls_not_admitted` lets a
+    re-ask of it alone run, which keeps the whole message to its limit however
+    often the model repeats the fan-out.
+    """
+    engine._message_calls_carried = True
+
+
+def _hold_message_calls(engine: QueryEngine) -> None:
+    """Keep what the message in flight has spent until its resume settles.
+
+    A resume after a cut under the length cap re-streams inside the same
+    message, so nothing resets the count there; a run re-driven from a snapshot
+    taken in between enters at the top of the message, where a count not marked
+    like this would be reset to zero.
+    """
+    engine._message_calls_carried = True
+
+
+def _release_message_calls(engine: QueryEngine) -> None:
+    """Nothing asks for the message again: the next one starts fresh.
+
+    Called where a resume settled, a message closed, a steer came in between,
+    a recovery ran out (the run winds down, or ends), a resumed message parks
+    for a decision, and where a recovery's message ends the run, so that no
+    mark outlives its message.
+    """
+    engine._message_calls_carried = False
+
+
+def _wind_down_refuses_every_call(
+    engine: QueryEngine, calls: Sequence[ToolCall]
+) -> bool:
+    """Whether the wind-down in force turns away every one of these calls.
+
+    True once the surface is narrowed to the terminal tool and none of the calls
+    names a tool on it. Such a message can run nothing, so asking the model to
+    carry it on would ask for calls that are refused again.
+    """
+    if not _soft_stop.tools_withdrawn(engine):
+        return False
+    surface = _soft_stop.terminal_surface(engine)
+    return not any(call.name in surface for call in calls)
+
+
+def _admit_tool_calls(
+    engine: QueryEngine, calls: Sequence[ToolCall], *, whole_message: bool = False
+) -> dict[str, str]:
+    """Decide which calls of a message run, and hold the decision for dispatch.
+
+    The refused calls are recorded on the engine, where :func:`_dispatch_tool`
+    finds them and answers each with its refusal, in the order the model asked
+    — so the main path and both recovery paths refuse through one door. The
+    caller gets a copy: the engine's record shrinks as the refusals are
+    answered.
+    """
+    engine._unadmitted_tool_calls = _calls_not_admitted(
+        engine, calls, whole_message=whole_message
+    )
+    return dict(engine._unadmitted_tool_calls)
 
 
 async def _refuse_call_over_cap(
     engine: QueryEngine, tool_call: ToolCall
 ) -> AsyncIterator[TurnEvent]:
-    """Answer one call past the per-message cap with an error, without running it.
+    """Answer one call that was not admitted with an error, without running it.
 
     Nothing about the call counts as the tool failing: it is not charged to the
     circuit breaker or the error streaks, because the tool never ran, and a
@@ -11711,13 +11936,21 @@ async def _refuse_call_over_cap(
     for the rest of the run. The snapshot is written once, after the last of
     them, rather than once per refusal.
     """
-    engine._over_cap_tool_call_ids.discard(tool_call.id)
-    cap = engine.config.rc.max_tool_calls_per_turn
-    message = (
-        f"Not run: one message may make at most {cap} tool calls, and this "
-        "call came after that. Make the calls you still need in a later "
-        "message, fewer at a time."
-    )
+    reason = engine._unadmitted_tool_calls.pop(tool_call.id, NOT_ADMITTED_PER_MESSAGE)
+    rc = engine.config.rc
+    if reason == NOT_ADMITTED_BUDGET:
+        message = (
+            override_text(rc, "tool_call_budget_refusal_text")
+            .replace("{limit}", str(_tool_call_soft_cap(engine)))
+            .replace("{tool}", tool_call.name)
+        )
+    else:
+        message = (
+            override_text(rc, "tool_call_per_message_refusal_text")
+            .replace("{limit}", str(rc.max_tool_calls_per_turn))
+            .replace("{tool}", tool_call.name)
+        )
+    _count_refused_tool_call(engine, tool_call)
     yield TurnEvent(
         type=EventType.TOOL_RESULT,
         run_id=engine.config.run_id,
@@ -11738,8 +11971,9 @@ async def _refuse_call_over_cap(
         )
     )
     engine.forget_tool_name(tool_call.id)
-    if not engine._over_cap_tool_call_ids:
+    if not engine._unadmitted_tool_calls:
         await engine._persist_snapshot()
+        await _report_refused_tool_calls(engine)
 
 
 async def _answer_with_group_rules(
@@ -11805,7 +12039,7 @@ async def _dispatch_tool(
  ``tool_transport_starting`` is emitted by the **host's transport**
  (never by core) on cold start only.
  """
-    if tool_call.id in engine._over_cap_tool_call_ids:
+    if tool_call.id in engine._unadmitted_tool_calls:
         async for evt in _refuse_call_over_cap(engine, tool_call):
             yield evt
         return
@@ -14085,10 +14319,15 @@ _CORE_TURN_POLICIES: Final[TurnPolicyRegistry] = TurnPolicyRegistry(
                 register_turn=_longfile.register_completed_turn,
             ),
             dispatch=_dispatch_tool,
+            admit=_admit_tool_calls,
+            wound_down=_wind_down_refuses_every_call,
+            hold_message_calls=_hold_message_calls,
+            release_message_calls=_release_message_calls,
             park=_park_pause_interrupt,
             parked_event=_interrupt_parked_event,
             result_is_terminal=_history_tool_result_is_terminal,
             pair_orphans=_policy_pair_orphan_tool_calls,
+            recovery_result_event=_policy_truncation_result_event,
             wind_down=_enter_soft_stop,
             wind_down_budget=_soft_stop_turn_budget,
             pin_backstop=_pin_terminal_backstop,
@@ -14141,11 +14380,13 @@ _CORE_TURN_POLICIES: Final[TurnPolicyRegistry] = TurnPolicyRegistry(
             ),
             llm_terminal=_emit_llm_terminal,
             dispatch=_dispatch_tool,
+            admit=_admit_tool_calls,
+            carry_message_calls=_carry_message_calls,
+            release_message_calls=_release_message_calls,
             park=_park_pause_interrupt,
             parked_event=_interrupt_parked_event,
             result_is_terminal=_history_tool_result_is_terminal,
             pair_orphans=_policy_pair_orphan_tool_calls,
-            tool_use_stop=_policy_tool_use_message_stop,
             recovery_result_event=_policy_truncation_result_event,
         ),
     )
