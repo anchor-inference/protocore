@@ -6,6 +6,8 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+## [2.0.0b7] - 2026-12-01
+
 ### Fixed
 
 - **A seeded answer whose question an earlier pass removed is still an answer.**
