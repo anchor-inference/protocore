@@ -22,10 +22,12 @@ from protocore.contracts.types import (
     COMPACTION_SUMMARY_METADATA_KEY,
     IMAGE_REFS_METADATA_KEY,
     SESSION_HISTORY_SEED_METADATA_KEY,
+    SESSION_SEED_ANSWER_METADATA_KEY,
     SESSION_SEED_MASKED_FORM_METADATA_KEY,
     CompactionSourceRef,
     ImageRefBlock,
     Message,
+    MessageOrigin,
     MessageRole,
     TextBlock,
     ThinkingBlock,
@@ -36,7 +38,7 @@ from protocore.contracts.types import (
 from protocore.providers.openai_compat.spec import ProviderCapabilities, ReasoningReplay
 from protocore.providers.openai_compat.wire import messages_to_wire
 from protocore.runtime.context import session_seed as seed_module
-from protocore.runtime.context.compaction import estimate_message_tokens
+from protocore.runtime.context.compaction import estimate_message_tokens, is_text_only_assistant
 from protocore.runtime.context.session_memory import (
     END_OF_SUMMARY_MARKER,
     ArtifactLedger,
@@ -1298,6 +1300,194 @@ def test_in_run_compaction_remasks_the_seeded_newest_turn_first_to_the_next_seed
     assert wire_run == wire_next
     assert not any(SESSION_SEED_MASKED_FORM_METADATA_KEY in m.metadata for m in run)
     assert _pairs_valid(run)
+
+
+def _flagged_answers(messages: Sequence[Message]) -> list[str]:
+    return [m.text for m in messages if m.metadata.get(SESSION_SEED_ANSWER_METADATA_KEY) is True]
+
+
+def _unflagged_texts(messages: Sequence[Message]) -> list[str]:
+    return [m.text for m in messages if m.metadata.get(SESSION_SEED_ANSWER_METADATA_KEY) is False]
+
+
+@pytest.mark.parametrize("budget", [BUDGET, 3_000, 700])
+def test_the_seed_flags_the_closing_answer_of_each_turn_it_carries(budget: int) -> None:
+    narrated = [
+        _user("question 1: find the items"),
+        _assistant("Looking for the items first."),
+        _calls(("c1", "Search", {"query": "items"})),
+        _results(("c1", _bulky("t1", 4000))),
+        _assistant("Answer 1: the second item is I1."),
+    ]
+    unanswered = [
+        _user("question 2: and more"),
+        _calls(("c2", "Search", {"query": "more"})),
+        _results(("c2", _bulky("t2", 2000))),
+    ]
+    history = _session(_turn(0), narrated, unanswered, _turn(3))
+    seed = build_session_seed(history, SessionMemory(turn_index=4), budget, RC, position=_position)
+    assert seed.messages
+
+    flagged = [m for m in seed.messages if m.metadata.get(SESSION_SEED_ANSWER_METADATA_KEY) is True]
+    assert flagged
+    for message in flagged:
+        assert message.role is MessageRole.assistant and message.metadata.get(SESSION_HISTORY_SEED_METADATA_KEY) is True
+        assert not any(isinstance(b, ToolUseBlock) for b in message.content_blocks)
+    # Whatever the seed kept, a flagged message closes its turn and no narration or tool round is flagged.
+    for turn in split_turns([m for m in seed.messages if m.metadata.get(SESSION_HISTORY_SEED_METADATA_KEY) is True]):
+        marked = [i for i, m in enumerate(turn) if m.metadata.get(SESSION_SEED_ANSWER_METADATA_KEY) is True]
+        assert marked in ([], [len(turn) - 1])
+    texts = _flagged_answers(seed.messages)
+    assert not any("Looking for the items" in t for t in texts)
+    # The seed says so where a message is not an answer: narration carries the key as False.
+    assert all("Looking for the items" not in t for t in texts)
+    for message in seed.messages:
+        if message.role is MessageRole.assistant and "Looking for the items" in message.text:
+            assert message.metadata.get(SESSION_SEED_ANSWER_METADATA_KEY) is False
+    if budget == BUDGET:
+        assert any(t.startswith("Answer 1:") for t in texts)
+        assert any(t.startswith("Answer 3:") for t in texts)
+        assert not any("question 2" in t for t in texts)
+
+
+def _compaction_record(text: str = "<compacted-turn kind='floor'>[operator's words omitted]</compacted-turn>") -> Message:
+    return Message(
+        role=MessageRole.user,
+        origin=MessageOrigin.compaction,
+        content_blocks=[TextBlock(text=text)],
+        metadata={COMPACTION_SUMMARY_METADATA_KEY: True},
+    )
+
+
+def test_every_answer_of_a_turn_a_stored_record_merged_is_flagged() -> None:
+    """A floor digest persisted where an operator message was joins two answers into one turn."""
+    from protocore.runtime.context.compaction import _seeded_answer_indices
+
+    t0, t1, t2 = _turn(0, tools=0), _turn(1, tools=0), _turn(2, tools=0)
+    merged = [*t0, _compaction_record(), *t1[1:]]
+    assert len(split_turns(merged)) == 1
+    seed = build_session_seed(_session(merged, t2), SessionMemory(turn_index=3), 200_000, RC, position=_position)
+    messages = [*seed.messages, _user("the new task")]
+    answers = [i for i, m in enumerate(messages) if m.metadata.get(SESSION_SEED_ANSWER_METADATA_KEY) is True]
+    assert [messages[i].text.split(":")[0] for i in answers] == ["Answer 0", "Answer 1", "Answer 2"]
+    assert not any(m.metadata.get(SESSION_SEED_ANSWER_METADATA_KEY) for m in seed.messages if m.role is not MessageRole.assistant)
+    # With the newest turn kept whole, the older two answers are protected.
+    assert _seeded_answer_indices(messages, RC, keep_turns=1) == frozenset(answers[:2])
+
+
+def test_an_answer_before_a_nudge_or_a_reasoning_only_message_is_flagged_and_narration_is_not() -> None:
+    nudge = Message(
+        role=MessageRole.user,
+        origin=MessageOrigin.nudge,
+        content_blocks=[TextBlock(text="Continue.")],
+    )
+    reasoning = Message(role=MessageRole.assistant, content_blocks=[], reasoning_content="thinking")
+    turn = [
+        _user("question 1: do it"),
+        _assistant("Answer A: first."),
+        nudge,
+        _assistant("Narration B1, before the call."),
+        _assistant("Narration B2, right before the call."),
+        reasoning,
+        _calls(("c1", "Search", {"query": "x"})),
+        _results(("c1", _bulky("t1", 200))),
+        _assistant("Answer C: done."),
+        reasoning,
+    ]
+    seed = build_session_seed(_session(turn), SessionMemory(turn_index=1), 200_000, RC, position=_position)
+    assert _flagged_answers(seed.messages) == ["Answer A: first.", "Answer C: done."]
+    assert _unflagged_texts(seed.messages) == ["Narration B1, before the call.", "Narration B2, right before the call."]
+
+
+def test_text_before_a_nudge_that_stands_before_a_call_is_flagged_as_the_structural_rule_reads_it() -> None:
+    """The look ahead stops at a nudge or recovery message: the limit documented with the flag."""
+    nudge = Message(
+        role=MessageRole.user,
+        origin=MessageOrigin.nudge,
+        content_blocks=[TextBlock(text="Verify before you answer.")],
+    )
+    turn = [
+        _user("question 1: do it"),
+        _assistant("Draft D, before the nudge."),
+        nudge,
+        _calls(("c1", "Search", {"query": "x"})),
+        _results(("c1", _bulky("t1", 200))),
+        _assistant("Answer F: done."),
+    ]
+    seed = build_session_seed(_session(turn), SessionMemory(turn_index=1), 200_000, RC, position=_position)
+    assert _flagged_answers(seed.messages) == ["Draft D, before the nudge.", "Answer F: done."]
+
+
+def test_a_mark_the_message_arrived_with_is_recomputed_not_kept() -> None:
+    """A history re-seeded from messages that an earlier seed marked gets this seed's reading."""
+    stale = _assistant("Stale narration.").model_copy(update={"metadata": {SESSION_SEED_ANSWER_METADATA_KEY: True}})
+    call = _calls(("c1", "Search", {"query": "x"}))
+    call = call.model_copy(update={"metadata": {**call.metadata, SESSION_SEED_ANSWER_METADATA_KEY: True}})
+    result = _results(("c1", _bulky("t1", 200)))
+    final = _assistant("Answer G: done.").model_copy(update={"metadata": {SESSION_SEED_ANSWER_METADATA_KEY: False}})
+    turn = [_user("question 1: do it"), stale, call, result, final]
+    seed = build_session_seed(_session(turn), SessionMemory(turn_index=1), 200_000, RC, position=_position)
+    assert _flagged_answers(seed.messages) == ["Answer G: done."]
+    assert _unflagged_texts(seed.messages) == ["Stale narration."]
+    for message in seed.messages:
+        if not is_text_only_assistant(message):
+            assert SESSION_SEED_ANSWER_METADATA_KEY not in message.metadata
+
+
+@pytest.mark.parametrize("budget", [200_000, 3_000, 700, 300])
+def test_the_narration_of_an_unanswered_turn_is_not_flagged_in_any_form(budget: int) -> None:
+    unanswered = [
+        _user("question 9: go"),
+        _assistant("Let me look that up first."),
+        _calls(("c9", "Search", {"query": "x"})),
+        _results(("c9", _bulky("t9", 30_000))),
+    ]
+    seed = build_session_seed(
+        _session(_turn(0), _turn(1), unanswered), SessionMemory(turn_index=3), budget, RC, position=_position
+    )
+    assert "Let me look that up first." not in _flagged_answers(seed.messages)
+    # Every form of it says the narration is not an answer; the seed does not leave that to the neighbour.
+    assert set(_unflagged_texts(seed.messages)) <= {"Let me look that up first."}
+    kept = [m for m in seed.messages if m.text == "Let me look that up first."]
+    assert all(m.metadata.get(SESSION_SEED_ANSWER_METADATA_KEY) is False for m in kept)
+
+
+def test_the_flag_reaches_every_form_of_an_answered_turn() -> None:
+    answered = [
+        _user("question 9: go"),
+        _assistant("Let me look that up first."),
+        _calls(("c9", "Search", {"query": "x"})),
+        _results(("c9", _bulky("t9", 30_000))),
+        _assistant("Answer 9: found it."),
+    ]
+    forms = set()
+    for budget in (*range(40, 3_000, 40), *range(3_000, 60_000, 1_000)):
+        seed = build_session_seed(
+            _session(_turn(0), _turn(1), answered), SessionMemory(turn_index=3), budget, RC, position=_position
+        )
+        if not any(m.text.startswith("Answer 9") for m in seed.messages):
+            continue
+        forms.add("words" if seed.words_only_turns else "trimmed" if seed.trimmed_turns else "whole")
+        flagged = _flagged_answers(seed.messages)
+        assert "Answer 9: found it." in flagged
+        assert "Let me look that up first." not in flagged
+    assert forms == {"words", "trimmed", "whole"}
+
+
+def test_a_flagged_seed_protects_the_answers_after_the_questions_between_them_are_gone() -> None:
+    from protocore.runtime.context.compaction import _seeded_answer_indices
+
+    history = _session(_turn(0, tools=0), _turn(1, tools=0), _turn(2, tools=0), _turn(3, tools=0))
+    seed = build_session_seed(history, SessionMemory(turn_index=4), 200_000, RC, position=_position)
+    messages = [*seed.messages, _user("the new task")]
+    answers = [i for i, m in enumerate(messages) if m.metadata.get(SESSION_SEED_ANSWER_METADATA_KEY) is True]
+    assert len(answers) == 4
+    assert _seeded_answer_indices(messages, RC, keep_turns=1) == frozenset(answers[:3])
+
+    # The questions and tool rounds of the first three turns are gone; the newest turn is whole.
+    kept = [*(messages[i] for i in answers[:3]), *messages[answers[2] + 1 :]]
+    assert len(kept) == 6
+    assert _seeded_answer_indices(kept, RC, keep_turns=1) == frozenset({0, 1, 2})
 
 
 def test_recommend_seed_budget_splits_the_room_up_to_the_trigger() -> None:

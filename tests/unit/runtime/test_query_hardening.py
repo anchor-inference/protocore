@@ -23,6 +23,7 @@ from protocore.contracts.runtime_constants import LoopConstants
 from protocore.contracts.types import (
     PARTIAL_ASSISTANT_ATTEMPT_METADATA_KEY,
     SESSION_HISTORY_SEED_METADATA_KEY,
+    SESSION_SEED_ANSWER_METADATA_KEY,
     HookEvent,
     Message,
     MessageRole,
@@ -1164,9 +1165,15 @@ async def test_force_compaction_shrinks_seeded_cross_run_history(
     assert persistable == history[-3:]
 
 
-def _seeded_incident_history() -> list[Message]:
-    """Five prior-run seed turns and the current task, as measured on a client stand."""
+def _seeded_incident_history(*, flagged: bool = False) -> list[Message]:
+    """Five prior-run seed turns and the current task, as measured on a deployment.
+
+    ``flagged`` marks each turn's closing answer the way a session seed does; without it
+    the history is what a host that seeds its own builds, read by structure, where of two
+    text-only assistant messages in a row the first is narration. Both read the same.
+    """
     seed = {SESSION_HISTORY_SEED_METADATA_KEY: True}
+    answer = {**seed, SESSION_SEED_ANSWER_METADATA_KEY: True} if flagged else seed
     return [
         Message(
             role=MessageRole.user,
@@ -1178,7 +1185,7 @@ def _seeded_incident_history() -> list[Message]:
             content_blocks=[TextBlock(text="prior answer " * 1_200)],
             metadata=seed,
         ),
-        Message(role=MessageRole.assistant, content_blocks=[TextBlock(text="ok")], metadata=seed),
+        Message(role=MessageRole.assistant, content_blocks=[TextBlock(text="ok")], metadata=answer),
         Message(
             role=MessageRole.user,
             content_blocks=[TextBlock(text="another prior task " * 1_200)],
@@ -1187,7 +1194,7 @@ def _seeded_incident_history() -> list[Message]:
         Message(
             role=MessageRole.assistant,
             content_blocks=[TextBlock(text="prior answer two " * 1_200)],
-            metadata=seed,
+            metadata=answer,
         ),
         Message(role=MessageRole.user, content_blocks=[TextBlock(text="CURRENT TASK VERBATIM")]),
     ]
@@ -1256,8 +1263,10 @@ async def test_proactive_force_compaction_keeps_seeds_and_routine_window(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("flagged", [True, False])
 async def test_proactive_force_compaction_with_the_default_takes_earlier_turns_and_keeps_the_rest(
     in_memory_runtime,
+    flagged: bool,
 ) -> None:
     """The default routine pass condenses the seed's turns, but only the ones it may.
 
@@ -1270,7 +1279,7 @@ async def test_proactive_force_compaction_with_the_default_takes_earlier_turns_a
 
     rc = LoopConstants(model_context_window=65_536)
     assert rc.compaction_seeded_turns_first_enabled and rc.compaction_seed_min_keep_turns == 1
-    history = _seeded_incident_history()
+    history = _seeded_incident_history(flagged=flagged)
     before = [message.model_dump_json() for message in history]
     llm = in_memory_runtime["llm"]
     for _ in range(4):

@@ -602,6 +602,26 @@ Survives snapshot/resume via ``model_dump``/``model_validate``. Tier-1 shedding
 preserves it (``model_copy`` keeps ``metadata``); seeded turns are added to the
 Tier-2 protected set so a summary never silently drops the tag."""
 
+SESSION_SEED_ANSWER_METADATA_KEY = "protocore.session_seed_answer"
+"""``Message.metadata`` mark on each text-only assistant message a session seed
+carries: ``True`` on an answer, ``False`` on narration. An answer is an
+assistant message with text and no tool calls that no tool call or result
+follows before the next user message. It is usually the last message of its
+turn; a turn that a stored compaction record or nudge joined to the next one
+holds one per answer. The text before a tool round, and the text of a turn that
+ended in one, is ``False``; so is each of two text-only messages in a row before
+a call. A nudge or recovery message between the text and the call ends the
+look-ahead, so the text before it counts as an answer.
+
+The seed writes it once, where the turn is whole. A reader that has to tell an
+earlier run's answer from its narration — a routine compaction pass choosing
+which answers to leave as they were said — then reads the message itself, not
+what happens to stand next to it: the operator messages around an answer are
+the first thing a pass removes, and an answer that lost its question is still
+the answer. A seeded turn where no message carries the mark (a host that seeds
+its own) is read by structure instead: see
+:func:`protocore.runtime.context.compaction._seeded_answer_indices`."""
+
 SESSION_SEED_MASKED_FORM_METADATA_KEY = "protocore.session_seed_masked_form"
 """``Message.metadata`` entry on a message of a seed's newest, unmasked turns:
 the masked form the next seed would carry for that message, as
@@ -2051,6 +2071,7 @@ __all__ = [
     "IMAGE_REFS_METADATA_KEY",
     "ORIGIN_METADATA_KEY",
     "QUEUED_ITEMS_METADATA_KEY",
+    "SESSION_SEED_ANSWER_METADATA_KEY",
     "SESSION_SEED_MASKED_FORM_METADATA_KEY",
     "SESSION_SEED_MASK_METADATA_KEY",
     "TERMINAL_REFUSAL_NEEDS_WORK_METADATA_KEY",
