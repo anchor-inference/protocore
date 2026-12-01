@@ -129,7 +129,7 @@ async def test_seed_only_history_survives_idle_proactive_passes_and_a_flaky_summ
     reactive pass whose summariser is down still shrinks the history: the
     floor removes the seeded span and leaves a digest that keeps the seed tag.
     """
-    rc = LoopConstants(model_context_window=65_536)
+    rc = LoopConstants(model_context_window=65_536, compaction_seeded_turns_first_enabled=False)
     llm = _FlakySummariser()
     manager = _manager(llm, rc)
     history = _seeded_history()
@@ -287,7 +287,9 @@ async def test_a_summariser_outage_is_not_a_failed_pass() -> None:
 @pytest.mark.asyncio
 async def test_a_routine_pass_with_nothing_eligible_spends_nothing() -> None:
     llm = _FlakySummariser()
-    manager = _manager(llm, LoopConstants(model_context_window=65_536))
+    manager = _manager(
+        llm, LoopConstants(model_context_window=65_536, compaction_seeded_turns_first_enabled=False)
+    )
     state = CompactionState()
 
     for _ in range(5):
@@ -463,6 +465,14 @@ def test_the_probe_shapes_cover_both_answers_for_every_tier() -> None:
     """Each shape is there to exercise one side of one tier's line."""
     manager = _manager(
         _FlakySummariser(),
+        LoopConstants(
+            model_context_window=65_536,
+            compaction_keep_recent_turns=1,
+            compaction_seeded_turns_first_enabled=False,
+        ),
+    )
+    seeds_first = _manager(
+        _FlakySummariser(),
         LoopConstants(model_context_window=65_536, compaction_keep_recent_turns=1),
     )
     shapes = _probe_shapes()
@@ -471,6 +481,8 @@ def test_the_probe_shapes_cover_both_answers_for_every_tier() -> None:
         return manager.has_proactive_work(shapes[name], CompactionState(), force=True, **kwargs)
 
     assert not works("seeded only")
+    # Seeded turns are work for a routine pass that takes them first.
+    assert seeds_first.has_proactive_work(shapes["seeded only"], CompactionState(), force=True)
     assert works("old summaries only")
     # Without the summariser the floor can still remove old summaries.
     assert works("old summaries only", llm_tiers=False)

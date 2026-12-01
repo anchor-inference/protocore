@@ -10,7 +10,7 @@
 Больше ничто в ядре его не импортирует.
 
 ```bash
-pip install "protocore[mcp]==2.0.0b4"   # добавляет httpx для HTTP-транспорта
+pip install "protocore[mcp]==2.0.0b5"   # добавляет httpx для HTTP-транспорта
 ```
 
 Транспорту stdio ничего не нужно; транспорту streamable HTTP нужен `httpx`,

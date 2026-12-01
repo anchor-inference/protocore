@@ -513,6 +513,9 @@ _WHOLE_HISTORY_BY_DESIGN: dict[str, _Declaration] = {
     "protocore/runtime/context/compaction.py::run_tier1_truncation": _whole(
         "sheds bytes from the whole transcript so it fits the context window"
     ),
+    "protocore/runtime/context/compaction.py::_seed_protected_indices": _whole(
+        "decides which positions anywhere in the transcript a pass must leave whole"
+    ),
     "protocore/runtime/context/compaction.py::_compaction_reference_indices": _whole(
         "locates frozen bootstrap reference blocks anywhere in the transcript"
     ),
@@ -1760,6 +1763,18 @@ _SEED_KEY_DERIVED_ELSEWHERE: dict[str, str] = {
     ),
     "protocore/runtime/context/compaction.py::_session_history_seed_indices": (
         "compaction withholds the lossy Tier-2 collapse from seeded turns by INDEX into the list it is given"
+    ),
+    "protocore/runtime/context/ledger.py::is_seeded_message": (
+        "classifies ONE message it is handed as carried in from an earlier run, so the "
+        "ledger records what came from it apart from this run's own values"
+    ),
+    "protocore/runtime/context/ledger.py::ledger_message": (
+        "tags a ledger read only from seeded messages as seeded, so the run's persistence "
+        "leaves it out like the messages it was read from"
+    ),
+    "protocore/runtime/context/compaction.py::_is_seeded_turn_start": (
+        "classifies ONE message it is handed as the operator message that opens a turn "
+        "seeded from an earlier run; the caller counts them by INDEX into the whole list"
     ),
     "protocore/runtime/context/compaction.py::_is_plain_operator_turn": (
         "classifies ONE message it is handed: a turn seeded from an earlier "
