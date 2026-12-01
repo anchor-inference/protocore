@@ -40,7 +40,7 @@ import json
 import re
 import weakref
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Final
 
@@ -199,9 +199,12 @@ class CompactionAttempt:
     target leaves ``compaction_target_ratio`` of the room above it."""
     ledger_tokens: int = 0
     outcome: str = ""
-    """``below_target``, ``below_trigger``, ``floor`` (the floor removed spans
-    and reached the target), ``at_floor`` (nothing left to remove, still above
-    the trigger) or ``unchanged`` (no tier had anything to do)."""
+    """``below_target`` (at or under the target, and under the trigger),
+    ``below_trigger`` (under the trigger, above the target), ``at_floor`` (the
+    floor removed all it could, still above the trigger), ``above_trigger``
+    (freed something, still above the trigger: the target itself lay at or
+    above it, or nothing more could be taken) or ``unchanged`` (nothing was
+    freed)."""
 
 
 @dataclass(slots=True)
@@ -1409,6 +1412,59 @@ def _seed_protected_indices(
     return frozenset(idx for idx in seeds if idx >= first_kept)
 
 
+def _seeded_answer_indices(
+    history: list[Message],
+    rc: LoopConstants,
+    *,
+    budget_tokens: int | None = None,
+    keep_turns: int | None = None,
+) -> frozenset[int]:
+    """The seeded assistant answers a routine pass leaves as they were said.
+
+    An answer is the last text-only assistant message of a run of seeded
+    messages, before the next user message or the end of the seeded history; a
+    turn's earlier text-only messages (narration before a tool call) are not
+    answers. The newest answers are kept, up to
+    ``compaction_seeded_answers_protected_share`` of the window in all, and no
+    more than ``budget_tokens`` when the pass gives one (the room the prompt has
+    under its trigger beyond what it cannot change: see the manager): answers
+    kept without a bound can hold the prompt over the trigger by themselves,
+    leaving the pass nothing but this run's own work to take. The first answer
+    that does not fit ends the list, so what is kept is a newest run of them.
+    The answers of the newest ``keep_turns`` seeded turns are kept whole anyway
+    (:func:`_seed_protected_indices`), and so take nothing from the bound.
+    """
+    seeds = _session_history_seed_indices(history)
+    kept_whole = (
+        _seed_protected_indices(history, compact_seeded_history=False, seeds_first_keep_turns=keep_turns)
+        if keep_turns is not None
+        else frozenset()
+    )
+    answers: list[int] = []
+    for idx, message in enumerate(history):
+        if (
+            message.role is not MessageRole.assistant
+            or idx not in seeds
+            or idx in kept_whole
+            or any(isinstance(block, ToolUseBlock) for block in message.content_blocks)
+            or not any(isinstance(block, TextBlock) and block.text.strip() for block in message.content_blocks)
+        ):
+            continue
+        following = history[idx + 1] if idx + 1 < len(history) else None
+        if following is None or following.role is MessageRole.user or idx + 1 not in seeds:
+            answers.append(idx)
+    budget = int(rc.model_context_window * rc.compaction_seeded_answers_protected_share)
+    if budget_tokens is not None:
+        budget = min(budget, budget_tokens)
+    kept: set[int] = set()
+    for idx in reversed(answers):
+        budget -= estimate_message_tokens(history[idx], rc)
+        if budget < 0:
+            break
+        kept.add(idx)
+    return frozenset(kept)
+
+
 def _compaction_reference_indices(history: list[Message]) -> frozenset[int]:
     """Return the history indices of frozen reference blocks (bootstrap context).
 
@@ -1575,6 +1631,20 @@ def _wrap_compaction_summary(anchor_key: str, summary_text: str, *, attributes: 
     """
     extra = f" {attributes}" if attributes else ""
     return f"<compacted-turn id='{anchor_key}'{extra}>\n{summary_text}\n</compacted-turn>"
+
+
+def _expected_summary_tokens(anchor_key: str, before_tokens: int, rc: LoopConstants) -> int:
+    """What a summary of ``before_tokens`` is expected to weigh: its wrapper and its output budget.
+
+    The budget is a ceiling the summariser is asked to stay under, so this is
+    the most a summary is expected to cost and ``before_tokens`` less it the
+    least a summary is expected to free.
+    """
+    budget = min(
+        rc.compaction_summary_max_output_tokens,
+        max(rc.compaction_summary_min_output_tokens, int(before_tokens * rc.compaction_summary_ratio)),
+    )
+    return _compaction_wrapper_floor_tokens(anchor_key, rc) + budget
 
 
 def _compaction_wrapper_floor_tokens(anchor_key: str, rc: LoopConstants) -> int:
@@ -2082,6 +2152,7 @@ def _plan_tier2(
     protect_tail_from_index: int | None,
     compact_seeded_history: bool,
     seeds_first_keep_turns: int | None,
+    seeded_answers_budget_tokens: int | None = None,
     retry_failed_units: bool,
 ) -> _Tier2Plan | None:
     """Decide which units a Tier 2 pass would send, without sending any.
@@ -2145,9 +2216,16 @@ def _plan_tier2(
     if seeds_first_keep_turns is not None and not compact_seeded_history:
         # An earlier turn's question is the operator's wording like any other,
         # and stays whole here: what condenses it is the fold, which quotes it
-        # in the ledger first. Its answer and tool exchange are still taken.
-        protected = protected | frozenset(
-            idx for idx, message in enumerate(history) if _is_seeded_turn_start(message)
+        # in the ledger first. Its answer stays too, the newest ones up to a
+        # share of the window: it is what a follow-up refers to, and already
+        # the short form of the turn. The tool exchange in between is what is
+        # taken.
+        protected = (
+            protected
+            | frozenset(idx for idx, message in enumerate(history) if _is_seeded_turn_start(message))
+            | _seeded_answer_indices(
+                history, rc, budget_tokens=seeded_answers_budget_tokens, keep_turns=seeds_first_keep_turns
+            )
         )
 
     # Reference blocks are a Tier-1-ONLY shed surface (A2(2) recoverable blob
@@ -2311,6 +2389,7 @@ def tier2_has_work(
     protect_tail_from_index: int | None = None,
     compact_seeded_history: bool = False,
     seeds_first_keep_turns: int | None = None,
+    seeded_answers_budget_tokens: int | None = None,
     retry_failed_units: bool = False,
 ) -> bool:
     """Whether :func:`run_tier2_summarisation` would send or drop anything."""
@@ -2324,6 +2403,7 @@ def tier2_has_work(
         protect_tail_from_index=protect_tail_from_index,
         compact_seeded_history=compact_seeded_history,
         seeds_first_keep_turns=seeds_first_keep_turns,
+        seeded_answers_budget_tokens=seeded_answers_budget_tokens,
         retry_failed_units=retry_failed_units,
     )
     return plan is not None and (plan.synthetic_removed > 0 or bool(plan.jobs))
@@ -2344,6 +2424,7 @@ async def run_tier2_summarisation(
     keep_recent_turns: int | None = None,
     compact_seeded_history: bool = False,
     seeds_first_keep_turns: int | None = None,
+    seeded_answers_budget_tokens: int | None = None,
     retry_failed_units: bool = False,
     blob_store: IBlobStore | None = None,
     tenant_id: str = "",
@@ -2452,6 +2533,7 @@ async def run_tier2_summarisation(
         protect_tail_from_index=protect_tail_from_index,
         compact_seeded_history=compact_seeded_history,
         seeds_first_keep_turns=seeds_first_keep_turns,
+        seeded_answers_budget_tokens=seeded_answers_budget_tokens,
         retry_failed_units=retry_failed_units,
     )
     if plan is None:
@@ -2479,13 +2561,39 @@ async def run_tier2_summarisation(
     # In a routine pass that works through seeded spans first, no batch holds
     # both a seed-only job and one of the run's own: the first batch of own
     # jobs goes out only after the last seeded batch has settled, so a pass that
-    # freed enough from seeded spans stops before it reaches them.
+    # freed enough from seeded spans stops before it reaches them. A batch of
+    # seeded jobs holds no more of them than what is still owed needs, counting
+    # each at what its summary is expected to free (its size less the summary's
+    # budget), so a pass owed one turn's worth does not send every earlier turn
+    # at once, and one owed several small ones does not send them a few at a
+    # time; a batch short of what is owed is followed by the next. The run's own
+    # jobs are sized the same way where a seed carried history in: once the
+    # seeded ones have settled, a pass a few hundred tokens short does not send
+    # a whole batch of this run's results to be summarised for them. A host that
+    # seeds nothing keeps whole batches.
     seeds_first = seeds_first_keep_turns is not None and not compact_seeded_history
+    sized_for = (
+        free_target_tokens if seeds_first and bool(_session_history_seed_indices(history)) else None
+    )
     job_groups = [[job for job in jobs if job[4]], [job for job in jobs if not job[4]]] if seeds_first else [jobs]
-    batches = [
-        group[offset : offset + batch_size] for group in job_groups for offset in range(0, len(group), batch_size)
-    ]
-    for batch in batches:
+
+    def next_batches() -> Iterator[list[Any]]:
+        for group in job_groups:
+            offset = 0
+            while offset < len(group):
+                size = batch_size
+                if sized_for is not None:
+                    owed = sized_for - freed
+                    size, covered = 0, 0
+                    for job in group[offset : offset + batch_size]:
+                        size += 1
+                        covered += max(0, job[3] - _expected_summary_tokens(job[1], job[3], rc))
+                        if covered >= owed:
+                            break
+                yield group[offset : offset + size]
+                offset += size
+
+    for batch in next_batches():
         if free_target_tokens is not None and freed >= free_target_tokens:
             break
         attempted += len(batch)
@@ -3032,6 +3140,7 @@ def _floor_units(
     protect_tail_from_index: int | None,
     compact_seeded_history: bool,
     seeds_first_keep_turns: int | None = None,
+    seeded_answers_budget_tokens: int | None = None,
 ) -> list[tuple[int, ...]]:
     """The spans the floor may remove, oldest first, as tuples of history positions.
 
@@ -3040,7 +3149,9 @@ def _floor_units(
     blocks, and — outside reactive recovery — turns seeded from an earlier run,
     except that a routine pass working through seeded turns first
     (``seeds_first_keep_turns``) may take all but the newest of them, and takes
-    them before any of this run's own spans.
+    them before any of this run's own spans — all but the newest seeded turns'
+    answers (up to ``compaction_seeded_answers_protected_share`` of the
+    window), which a routine pass never replaces with a digest or a summary.
     Earlier summaries, folds and operator turns are all removable here: an
     operator turn's words are in the ledger before it goes, and a summary is
     already the lossy copy. Tool pairing stays whole because a span is a
@@ -3063,6 +3174,16 @@ def _floor_units(
         )
     )
     seeds_eligible = _seeds_eligible(compact_seeded_history, seeds_first_keep_turns)
+    if seeds_first_keep_turns is not None and not compact_seeded_history:
+        # A routine pass leaves what the newest earlier turns answered as it
+        # was said: it is what a follow-up refers to, and already the short
+        # form of the turn. Recovery after a provider rejection may still take
+        # it, and so may a pass once the answers outgrow their share.
+        protected.update(
+            _seeded_answer_indices(
+                history, rc, budget_tokens=seeded_answers_budget_tokens, keep_turns=seeds_first_keep_turns
+            )
+        )
     units = [
         unit.indices
         for unit in _build_summarisation_units(history, eligible_upper, protected_indices=frozenset(protected))
@@ -3101,6 +3222,7 @@ def removable_indices(
     protect_tail_from_index: int | None = None,
     compact_seeded_history: bool = False,
     seeds_first_keep_turns: int | None = None,
+    seeded_answers_budget_tokens: int | None = None,
 ) -> frozenset[int]:
     """The history positions a pass may take out of the window at all.
 
@@ -3119,6 +3241,7 @@ def removable_indices(
             protect_tail_from_index=protect_tail_from_index,
             compact_seeded_history=compact_seeded_history,
             seeds_first_keep_turns=seeds_first_keep_turns,
+            seeded_answers_budget_tokens=seeded_answers_budget_tokens,
         )
         for idx in unit
     )
@@ -3132,6 +3255,7 @@ def floor_has_work(
     protect_tail_from_index: int | None = None,
     compact_seeded_history: bool = False,
     seeds_first_keep_turns: int | None = None,
+    seeded_answers_budget_tokens: int | None = None,
 ) -> bool:
     """Whether :func:`run_floor` has anything it could remove."""
     return bool(
@@ -3142,6 +3266,7 @@ def floor_has_work(
             protect_tail_from_index=protect_tail_from_index,
             compact_seeded_history=compact_seeded_history,
             seeds_first_keep_turns=seeds_first_keep_turns,
+            seeded_answers_budget_tokens=seeded_answers_budget_tokens,
         )
     )
 
@@ -3185,6 +3310,7 @@ async def run_floor(
     protect_tail_from_index: int | None = None,
     compact_seeded_history: bool = False,
     seeds_first_keep_turns: int | None = None,
+    seeded_answers_budget_tokens: int | None = None,
     ledger: Ledger | None = None,
     roles: ToolRoleMap = EMPTY_TOOL_ROLE_MAP,
     blob_store: IBlobStore | None = None,
@@ -3211,6 +3337,7 @@ async def run_floor(
         protect_tail_from_index=protect_tail_from_index,
         compact_seeded_history=compact_seeded_history,
         seeds_first_keep_turns=seeds_first_keep_turns,
+        seeded_answers_budget_tokens=seeded_answers_budget_tokens,
     )
     if free_target_tokens <= 0:
         return FloorResult(messages_dropped=0, tokens_freed=0, reached=False)

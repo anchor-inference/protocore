@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import base64
 import re
+from dataclasses import dataclass
 from typing import Final, Literal
 
 from protocore.constants import PROTOCOL_COMPACTED_TOOL_RESULT_V1
@@ -114,9 +115,86 @@ def is_compacted_placeholder(text: str) -> bool:
     return text.strip().startswith(f"{_MARKER}:")
 
 
+SEED_MASK_KEPT_HEADING: Final[str] = "Lines kept from it:"
+"""Heading above the lines of a masked output that were kept verbatim."""
+
+_SEED_MASK_HEAD_RE: Final[re.Pattern[str]] = re.compile(
+    r"\[Output of [^\n]+? from an earlier turn, (?P<characters>\d+) characters, "
+    r"not in this context(?P<error>; it reported an error)?\.\]"
+)
+_SEED_MASK_MORE_RE: Final[re.Pattern[str]] = re.compile(r"\(\+\d+ more such lines not kept\)")
+_SEED_MASK_PREVIEW_RE: Final[re.Pattern[str]] = re.compile(r"It began with \d+ characters:")
+
+
+def render_seed_mask_head(tool_name: str, characters: int, *, error: bool) -> str:
+    """The first line of a tool output a session seed carried masked.
+
+    The one place the line is written; :func:`parse_seed_mask` reads it
+    back, so the two cannot drift apart.
+    """
+    reported = "; it reported an error" if error else ""
+    return f"[Output of {tool_name} from an earlier turn, {characters} characters, not in this context{reported}.]"
+
+
+def render_seed_mask_more(count: int) -> str:
+    """The line that says how many kept lines did not fit the mask."""
+    return f"(+{count} more such lines not kept)"
+
+
+def render_seed_mask_preview_heading(characters: int) -> str:
+    """The line above the head of the output a mask carries."""
+    return f"It began with {characters} characters:"
+
+
+@dataclass(frozen=True, slots=True)
+class SeedMask:
+    """What a seed's mask of a tool output carries besides its own wording."""
+
+    lines: tuple[str, ...]
+    """The lines of the original output the mask kept, and the head it began with."""
+    reported_error: bool
+    """Whether the mask says the output was an error."""
+    characters: int
+    """How long the whole output was."""
+
+
+def parse_seed_mask(text: str) -> SeedMask | None:
+    """The content of a seed mask in ``text``, or ``None`` when ``text`` is no mask.
+
+    A mask's own wording (its first line, the headings, the count of lines not
+    kept) says how big the output was, not what it held; the lines left are the
+    ones the mask kept from the output itself and the head it began with. This
+    reads shape only: whether the text is a mask the seed wrote is for the
+    caller to know (:data:`~protocore.contracts.types.SESSION_SEED_MASK_METADATA_KEY`).
+    """
+    lines = text.lstrip().splitlines()
+    if not lines:
+        return None
+    head = _SEED_MASK_HEAD_RE.fullmatch(lines[0].rstrip())
+    if head is None:
+        return None
+    return SeedMask(
+        lines=tuple(
+            line
+            for line in lines[1:]
+            if line.strip() != SEED_MASK_KEPT_HEADING
+            and _SEED_MASK_MORE_RE.fullmatch(line.strip()) is None
+            and _SEED_MASK_PREVIEW_RE.fullmatch(line.strip()) is None
+        ),
+        reported_error=head["error"] is not None,
+        characters=int(head["characters"]),
+    )
+
+
 __all__ = [
+    "SEED_MASK_KEPT_HEADING",
     "CompactionVariant",
+    "SeedMask",
     "is_compacted_placeholder",
     "parse_compacted_placeholder",
+    "parse_seed_mask",
     "render_compacted_placeholder",
+    "render_seed_mask_head",
+    "render_seed_mask_more",
+    "render_seed_mask_preview_heading",
 ]

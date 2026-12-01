@@ -144,7 +144,31 @@ transcript holds their text. A ledger read only from seeded
 messages is itself tagged as seeded, so the run does not persist it; one that
 holds anything of this run is persisted, and the next run reads its quotes as
 earlier ones. A passage the operator said again counts where it was said
-last, whether the repeat is in this run or an earlier one.
+last, whether the repeat is in this run or an earlier one. The section's ceiling
+is the share of the budget or, when that is smaller, the heading and the line
+plus `compaction_ledger_seeded_quote_min_tokens` (default 1,000) for the quotes
+themselves, so that a question of up to about that size is shown whole in a
+small ledger instead of being named as omitted. The floor raises the ceiling;
+it reserves nothing, so this run's values still come first, and a question
+longer than the room the ledger has left is still cut, with the cut marked. 0
+leaves the ceiling at the share.
+
+**A seeded session's own masks are not values.** A tool output that a session
+seed carries masked starts with `[Output of … from an earlier turn, N
+characters, not in this context.]`. That line says how big the output was, not
+what it held: the ledger does not record it, its sizes, or an error flag
+raised on it. What the mask kept of the output itself — its kept lines and the
+head it began with — is read as the earlier run's values, behind this run's;
+an earlier run's failure is recorded from the first of those lines. The seed
+marks the block it masks (`SESSION_SEED_MASK_METADATA_KEY`), and the ledger
+looks for a mask only in a seeded output, never in this run's own output; the
+operator's words, which may begin with the same line, are read as a mask only
+where the seed marked the block. A seeded output without the mark is read by its
+shape, except the operator's reply. A reply the seed masked is quoted as the
+head the mask kept, and the quote ends with a line saying how long the reply was
+and that only the part above is kept; the mask's own wording is not quoted as
+the operator's. The mask is written and parsed by the same functions in
+`protocore.runtime.wire_format`, so the two cannot drift.
 
 **The operator's words are never cut in silence.** A quote is recorded whole —
 there is no per-quote length limit — and within the ledger's budget this
@@ -272,21 +296,49 @@ first in each tier — summarising, the fold, the floor — oldest first, and
 reaches this run's own spans only when none is left; the newest
 `compaction_seed_min_keep_turns` seeded turns (a seeded operator message with
 the answer and tool exchanges after it; one by default, the previous question
-and its answer) stay whole. Without the setting a routine pass leaves seeded
-turns to masking and to the seed's own re-masking of its newest turn, and
-only reactive recovery may compact them. The setting decides only that order:
-the ledger tells an earlier run's content from this run's by the message's
-seed tag whatever the setting says. Recovery compacts any seeded span whatever
-either setting says. The ledger itself is never fold material. A span that would mix seeded and current
-messages is left intact. A seeded operator message is the operator's wording
-like any other: summarising leaves it whole, and the fold, the floor and
-recovery copy it into the ledger verbatim, in the earlier-runs section, before
-they condense or remove it. The fold takes seeded spans only while one is left
-(and this run's own when every seeded span of the pass failed). An
-operator's turn — a typed one, or one a host marked `True` — is never
-summarised; a fold or the floor may take it only after the ledger has quoted
-it, whole. The operator's replies that arrive as tool results or inside runtime
-notes are quoted by the ledger before any tier takes them.
+and its answer) stay whole. That setting decides the order, not the depth: the
+pass aims where it would with the seeded turns counted as part of what it
+cannot change, takes seeded spans oldest first, and stops as soon as the prompt
+is where it aims — whichever of the estimate and the provider's count opened the
+pass, so a pass opened with the estimate at or under the trigger takes the same
+depth as one without the setting. Only when the seeded turns are what keeps the
+unchangeable part at the trigger is there no room outside them to aim into; the
+pass then aims `compaction_seeded_target_margin_ratio` of the trigger (5% by
+default) below the trigger, so that the next iteration does not cross it again.
+A pass that one seeded turn satisfies leaves the later ones. The summariser is
+not skipped for that reason while seeded turns are open to it. A batch of
+summaries holds no more spans than what is still owed needs, counting each at
+what its summary is expected to free, seeded ones and, in a history that holds
+seeded turns, this run's own alike, so a pass a few hundred tokens short does
+not send a whole batch of this run's results to be summarised. When the host
+passes the prompt it measured (the engine anchors it on the provider's count)
+and the estimate reads lower, in a history that holds seeded turns the
+difference counts with the overhead as part of what the pass cannot change, so a
+pass opened on the provider's count frees what that count is over by even where
+only seeded turns are removable. The final answer of a seeded turn, the last
+text-only assistant message before the next user message, is left as it was said
+by a routine pass — neither summarised nor replaced by a floor digest — for the
+newest answers, up to `compaction_seeded_answers_protected_share` of the window
+(a quarter by default) and never more than the room that is left under the
+trigger, less the margin, once the overhead, the kept tail and what else the
+pass cannot change are counted. A prompt that is already close to the trigger
+without them therefore protects fewer answers, or none: the share is a ceiling,
+not a guarantee. Older answers are open like any other seeded span. Without the
+setting a routine pass leaves seeded turns to masking and to the seed's own
+re-masking of its newest turn, and only reactive recovery may compact them. The
+setting decides only that order: the ledger tells an earlier run's content from
+this run's by the message's seed tag whatever the setting says. Recovery
+compacts any seeded span whatever either setting says. The ledger itself is
+never fold material. A span that would mix seeded and current messages is left
+intact. A seeded operator message is the operator's wording like any other:
+summarising leaves it whole, and the fold, the floor and recovery copy it into
+the ledger verbatim, in the earlier-runs section, before they condense or remove
+it. The fold takes seeded spans only while one is left (and this run's own when
+every seeded span of the pass failed). An operator's turn — a typed one, or one
+a host marked `True` — is never summarised; a fold or the floor may take it only
+after the ledger has quoted it, whole. The operator's replies that arrive as
+tool results or inside runtime notes are quoted by the ledger before any tier
+takes them.
 
 ### 11. Tool pairing stays whole
 
@@ -664,6 +716,8 @@ nothing or keep nothing; point the same code at a real provider to measure it.
 | `compaction_force_keep_recent_turns` | 1 | the same after a provider refusal |
 | `compaction_seeded_turns_first_enabled` | true | a routine pass summarises, folds and removes seeded turns before this run's own spans |
 | `compaction_seed_min_keep_turns` | 1 | newest seeded turns a routine pass leaves whole; 0 lets it take every one |
+| `compaction_seeded_answers_protected_share` | 0.25 | share of the window the newest seeded answers may hold while a routine pass leaves them as said, and never more than the room under the trigger (less the margin) the rest of the prompt leaves; older ones are open; 0 protects none, 1 every one |
+| `compaction_seeded_target_margin_ratio` | 0.05 | when seeded turns hold the unchangeable part at the trigger, how far under the trigger (as a fraction of it) a routine pass aims; 0 aims at the trigger |
 | `tool_result_truncation_ratio` | 0.10 | the most one tool result may take: a larger fresh result is cut to its head where it enters (the whole value stored, its reference named), and an older output this size is masked whatever its age |
 | `tool_result_entry_cap_tail_share` | 0.0 | the share of a fresh result cut where it enters that comes from the end of the output; the omitted middle is marked between head and tail. 0 keeps the head only; 0.25 keeps the last lines, where a failed build says why |
 | `compaction_mask_keep_recent_results` | 8 | outputs never masked for age |
@@ -689,6 +743,7 @@ nothing or keep nothing; point the same code at a real provider to measure it.
 | `compaction_ledger_min_tokens` | 1,000 | floor on the ledger budget |
 | `compaction_ledger_max_tokens` | 6,000 | ceiling on the ledger budget |
 | `compaction_ledger_seeded_quote_share` | 0.25 | most of the ledger budget the operator's words from earlier runs may take, after this run's own values; 0 leaves them out |
+| `compaction_ledger_seeded_quote_min_tokens` | 1,000 | least the earlier-runs section's ceiling may allow for the quotes themselves, on top of its heading and omission line; raises the ceiling and reserves nothing; 0 leaves the ceiling at the share |
 | `compaction_failed_max_retries` | 2 | failed passes at the floor before suspension |
 | `session_seed_full_turns` | 1 | newest earlier turns seeded with their tool exchanges in full |
 | `session_seed_mask_batch_turns` | 1 | turns that cross the masking boundary at once |

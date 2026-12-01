@@ -68,6 +68,7 @@ from protocore.contracts.types import (
     COMPACTION_LEDGER_METADATA_KEY,
     OPERATOR_WORDS_METADATA_KEY,
     SESSION_HISTORY_SEED_METADATA_KEY,
+    SESSION_SEED_MASK_METADATA_KEY,
     Message,
     MessageRole,
     TextBlock,
@@ -76,7 +77,7 @@ from protocore.contracts.types import (
 )
 from protocore.runtime.token_counting import estimate_tokens
 from protocore.runtime.tool_arguments import string_argument
-from protocore.runtime.wire_format import is_compacted_placeholder
+from protocore.runtime.wire_format import SeedMask, is_compacted_placeholder, parse_seed_mask
 
 LEDGER_METADATA_KEY: Final[str] = COMPACTION_LEDGER_METADATA_KEY
 """On the ledger message: its structured state, from which it is rebuilt."""
@@ -324,6 +325,11 @@ def _first_line(text: str) -> str:
         if line.strip():
             return _clip(line.strip(), _ERROR_LINE_MAX_CHARS)
     return ""
+
+
+def _masked_reply_cut_note(characters: int) -> str:
+    """The line that ends a quote of a reply the seed carried in cut."""
+    return f"[cut here: the reply was {characters} characters long, and only the part above is kept]"
 
 
 @dataclass(frozen=True, slots=True)
@@ -761,13 +767,33 @@ class Ledger:
         """
         self.own_content = self.own_content or not seeded
         content = block.canonical_content or block.content
-        if block.metadata.get(OPERATOR_WORDS_METADATA_KEY) is True and content.strip():
+        operator_reply = block.metadata.get(OPERATOR_WORDS_METADATA_KEY) is True
+        # A session seed's own mask says how big an output was, not what it
+        # held: its wording is no value anybody used, and its sizes and counts
+        # would be read as identifiers. What it kept of the output is read. The
+        # mask is the seed's, so it is looked for only in a seeded output the
+        # seed marked as masked (or, for a seed written before the mark, one
+        # that has the mask's shape): this run's own output that begins with
+        # the same line is ordinary text, and so is the operator's reply unless
+        # the seed marked it.
+        mask_flag = block.metadata.get(SESSION_SEED_MASK_METADATA_KEY)
+        mask: SeedMask | None = None
+        if seeded and mask_flag is not False and (mask_flag is True or not operator_reply):
+            mask = parse_seed_mask(content)
+        quoted = content
+        if mask is not None:
+            content = "\n".join(mask.lines)
+            # What the seed kept of a long reply is quoted, and the quote says
+            # it is the head of something longer: the mask's own wording is not
+            # the operator's.
+            quoted = "\n".join([*mask.lines, _masked_reply_cut_note(mask.characters)])
+        if operator_reply and quoted.strip():
             kept = f"blob {block.canonical_ref}" if block.canonical_ref else source
             self._add_operator(
-                OperatorQuote(content.strip(), kept, f"reply to {tool_name or 'a question'}", seeded=seeded)
+                OperatorQuote(quoted.strip(), kept, f"reply to {tool_name or 'a question'}", seeded=seeded)
             )
             self._identifiers_from(content, rank=RANK_OPERATOR, seeded=seeded)
-        if block.is_error:
+        if block.is_error or (mask is not None and mask.reported_error):
             first = _first_line(content)
             if first:
                 self._error(f"{tool_name or 'tool'}: {first}", seeded=seeded)
@@ -843,6 +869,7 @@ class Ledger:
         # cannot make the operator's earlier words vanish without a word. The
         # quotes themselves still get only what is left over, up to the share.
         earlier_cap = int(budget * rc.compaction_ledger_seeded_quote_share)
+        guaranteed = rc.compaction_ledger_seeded_quote_min_tokens if earlier_cap > 0 else 0
         earlier_floor = (
             estimate_tokens(f"## {earlier_title}", rc)
             + 1
@@ -851,6 +878,12 @@ class Ledger:
             if earlier_quotes or self.seeded_dropped
             else 0
         )
+        if guaranteed:
+            # The share is the section's ceiling when the ledger is large; in
+            # a small one the ceiling holds the guaranteed tokens at least, on
+            # top of the heading and the omission line. Room is still only what
+            # this run's own values leave unused.
+            earlier_cap = max(earlier_cap, earlier_floor + guaranteed)
         if earlier_floor > earlier_cap:
             earlier_floor = 0
         available = max(0, room - earlier_floor)
@@ -886,7 +919,11 @@ class Ledger:
             spent_sections += used
         # Earlier runs' quotes take what this run's values left unused, up to
         # their share; the heading is paid out of that room too.
-        earlier_room = min(earlier_cap, available + earlier_floor - spent_sections) - estimate_tokens(f"## {earlier_title}", rc) - 1
+        earlier_room = (
+            min(earlier_cap, available + earlier_floor - spent_sections)
+            - estimate_tokens(f"## {earlier_title}", rc)
+            - 1
+        )
         earlier_lines = (
             _earlier_quote_lines(earlier_quotes, self.seeded_dropped, rc, earlier_room)
             if (earlier_quotes or self.seeded_dropped) and earlier_room > 0

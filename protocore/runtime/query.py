@@ -3086,6 +3086,7 @@ async def _run_compaction(
             record_request=_record_summariser_request,
             llm_tiers=llm_tiers,
             overhead_tokens=engine.request_overhead_tokens(),
+            measured_prompt_tokens=engine.prompt_tokens_now(),
         )
     except CompactionExhaustedError as exc:
         # The transaction opened at ``pre_compact`` and cannot close on

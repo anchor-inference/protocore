@@ -224,6 +224,7 @@ from protocore.contracts.runtime_constants import LoopConstants
 from protocore.contracts.types import (
     COMPACTION_REFERENCE_METADATA_KEY,
     SESSION_HISTORY_SEED_METADATA_KEY,
+    SESSION_SEED_MASK_METADATA_KEY,
     SESSION_SEED_MASKED_FORM_METADATA_KEY,
     Message,
     MessageOrigin,
@@ -247,7 +248,13 @@ from protocore.runtime.context.session_memory import (
     render_ledger,
     render_ledger_count,
 )
-from protocore.runtime.wire_format import is_compacted_placeholder
+from protocore.runtime.wire_format import (
+    SEED_MASK_KEPT_HEADING,
+    is_compacted_placeholder,
+    render_seed_mask_head,
+    render_seed_mask_more,
+    render_seed_mask_preview_heading,
+)
 
 # Render-shape caps of the placeholder: they bound a string, not a behaviour.
 _KEPT_LINE_MAX_CHARS: Final[int] = 400
@@ -440,16 +447,15 @@ def _placeholder(
 ) -> str:
     content = result.content
     name = call.name if call is not None else "a tool"
-    error = "; it reported an error" if result.is_error else ""
-    lines = [f"[Output of {name} from an earlier turn, {len(content)} characters, not in this context{error}.]"]
+    lines = [render_seed_mask_head(name, len(content), error=result.is_error)]
     if kept:
-        lines.append("Lines kept from it:")
+        lines.append(SEED_MASK_KEPT_HEADING)
         lines.extend(_clip(line, _KEPT_LINE_MAX_CHARS) for line in kept[:_KEPT_LINES_MAX])
         if len(kept) > _KEPT_LINES_MAX:
-            lines.append(f"(+{len(kept) - _KEPT_LINES_MAX} more such lines not kept)")
+            lines.append(render_seed_mask_more(len(kept) - _KEPT_LINES_MAX))
     if preview_chars > 0 and content.strip():
         head = content[:preview_chars]
-        lines.append(f"It began with {len(head)} characters:")
+        lines.append(render_seed_mask_preview_heading(len(head)))
         lines.append(head + (_ELLIPSIS if len(head) < len(content) else ""))
     return "\n".join(lines)
 
@@ -632,6 +638,7 @@ def _mask(
                 blocks.append(block)
                 continue
             content = block.content
+            metadata = dict(block.metadata)
             if len(content) > preview and len(content) >= rc.session_seed_mask_min_chars:
                 kept = kept_memo.get((mi, bi))
                 if kept is None:
@@ -639,6 +646,7 @@ def _mask(
                 candidate = _placeholder(call, block, kept, preview)
                 if len(candidate) < len(content):
                     content = candidate
+                    metadata[SESSION_SEED_MASK_METADATA_KEY] = True
             images = block.images
             if whole_turn and images:
                 content = f"{content}\n{_images_note(block)}"
@@ -651,7 +659,7 @@ def _mask(
                     tool_call_id=block.tool_call_id,
                     content=content,
                     is_error=block.is_error,
-                    metadata=dict(block.metadata),
+                    metadata=metadata,
                     canonical_ref=block.canonical_ref,
                     path=block.path,
                     images=images,

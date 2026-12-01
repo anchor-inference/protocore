@@ -516,6 +516,9 @@ _WHOLE_HISTORY_BY_DESIGN: dict[str, _Declaration] = {
     "protocore/runtime/context/compaction.py::_seed_protected_indices": _whole(
         "decides which positions anywhere in the transcript a pass must leave whole"
     ),
+    "protocore/runtime/context/compaction.py::_seeded_answer_indices": _whole(
+        "locates the seeded assistant answers anywhere in the transcript so a routine floor leaves them whole"
+    ),
     "protocore/runtime/context/compaction.py::_compaction_reference_indices": _whole(
         "locates frozen bootstrap reference blocks anywhere in the transcript"
     ),
