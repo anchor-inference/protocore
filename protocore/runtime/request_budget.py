@@ -29,11 +29,12 @@ from protocore.runtime.tool_surface import read_tool_surface, tool_surface_token
 _logger = get_logger(__name__)
 
 #: What a request's size does not depend on. The output cap and the sampling
-#: temperature do not change the rendered prompt, and the observability
-#: context never reaches the wire; leaving them out lets a refit of the same
+#: temperature do not change the rendered prompt, and neither the
+#: observability context nor the hint on how the stream will be read reaches
+#: the wire; leaving them out lets a refit of the same
 #: prompt with a smaller cap reuse the count it already has.
 _SIZE_INDEPENDENT_FIELDS: frozenset[str] = frozenset(
-    {"max_tokens", "temperature", "observability"}
+    {"max_tokens", "temperature", "observability", "close_finished_tool_calls_after"}
 )
 
 #: Request options that move from one iteration to the next without changing

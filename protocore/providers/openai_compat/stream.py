@@ -118,6 +118,8 @@ class _OpenCall:
     name: str = ""
     arguments: str = ""
     started: bool = False
+    #: Its ``tool_use_stop`` went out before the stream ended.
+    closed: bool = False
 
 
 @dataclass(slots=True)
@@ -128,6 +130,17 @@ class StreamAssembler:
     reason, the usage chunk, the opaque reasoning entries. :meth:`feed` returns
     the deltas a chunk produces; :meth:`close` returns the ``tool_use_stop``
     for every call still open, flagged when its arguments were cut short.
+
+    With :attr:`close_finished_calls_after` set (the request's
+    ``close_finished_tool_calls_after``), once a message has begun more calls
+    than that, a call is closed as soon as the next one begins, when its
+    arguments and those of every call before it are already whole JSON
+    objects: servers stream the calls of a message one after another, so its
+    ``tool_use_stop`` need not wait for the end of the stream, and a reader
+    that has seen enough calls can stop reading while the model is still
+    writing. The stops leave in the order the calls began, whichever way they
+    close. Without it, or before that many calls, every stop comes with the
+    end of the stream.
     """
 
     repair_partial_arguments: bool = True
@@ -135,6 +148,9 @@ class StreamAssembler:
     #: Grammars of tool calls written as reply text; see
     #: :mod:`protocore.providers.text_tool_calls`.
     text_tool_calls: tuple[TextToolCallGrammar, ...] = ()
+    #: Close finished calls early once more than this many calls have begun;
+    #: ``None`` never closes a call before the stream ends.
+    close_finished_calls_after: int | None = None
     usage: dict[str, Any] | None = None
     finish_reason: str | None = None
     reasoning_details: list[dict[str, Any]] = field(default_factory=list)
@@ -142,6 +158,7 @@ class StreamAssembler:
     _slot_by_index: dict[int, int] = field(default_factory=dict)
     _stream_tag: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
     _guard: TextToolCallGuard | None = None
+    _generated: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.text_tool_calls:
@@ -169,6 +186,7 @@ class StreamAssembler:
             # ``reasoning`` (OpenRouter, newer vLLM) carry the same thing.
             reasoning = delta.get("reasoning_content") or delta.get("reasoning")
             if isinstance(reasoning, str) and reasoning:
+                self._generated.append(reasoning)
                 out.append(ProviderDelta(kind=ProviderDeltaKind.thinking, content=reasoning))
                 spoke = True
             details = delta.get("reasoning_details")
@@ -179,6 +197,7 @@ class StreamAssembler:
                     self.reasoning_details.extend(item for item in details if isinstance(item, dict))
             content = delta.get("content")
             if isinstance(content, str) and content:
+                self._generated.append(content)
                 shown = self._guard.feed(content) if self._guard is not None else content
                 if shown:
                     out.append(ProviderDelta(kind=ProviderDeltaKind.text, content=shown))
@@ -214,13 +233,23 @@ class StreamAssembler:
         if slot is not None and server_id and self._calls[slot].call_id != server_id and self._calls[slot].started:
             slot = None
         if slot is None:
+            if self.close_finished_calls_after is not None and len(self._calls) >= self.close_finished_calls_after:
+                # The call beginning now is past that many: what is finished
+                # before it is closed now.
+                out.extend(self._close_finished_calls())
             slot = len(self._calls)
             self._slot_by_index[index] = slot
             self._calls[slot] = _OpenCall(call_id=server_id or f"call_{self._stream_tag}_{slot}")
         call = self._calls[slot]
+        function = fragment.get("function") or {}
+        if call.closed:
+            # Its arguments were already a whole object, so nothing appended
+            # to them could still parse: dropped, the call stays as it closed.
+            if function.get("arguments"):
+                _logger.debug("dropped arguments that arrived after call %s was complete", call.call_id)
+            return out
         if server_id and not call.started:
             call.call_id = server_id
-        function = fragment.get("function") or {}
         name = function.get("name")
         if isinstance(name, str) and name and not call.name:
             call.name = name
@@ -238,8 +267,11 @@ class StreamAssembler:
                         tool_input_delta=call.arguments,
                     )
                 )
+        if isinstance(name, str):
+            self._generated.append(name)
         piece = function.get("arguments")
         if isinstance(piece, str) and piece:
+            self._generated.append(piece)
             call.arguments += piece
             if call.started:
                 out.append(
@@ -247,16 +279,61 @@ class StreamAssembler:
                 )
         return out
 
+    def _close_finished_calls(self) -> list[ProviderDelta]:
+        """A ``tool_use_stop`` for the open calls, oldest first, whose arguments are a whole object.
+
+        Asked when a new call begins. The walk stops at the first open call
+        that is not whole yet: one with no name, no arguments, or arguments
+        that do not parse as a bare JSON object (a server may still send the
+        rest, and a fenced or wrapped object is read only by :meth:`close`).
+        That call and every call after it close with the stream, as before, so
+        the stops always leave in the order the calls began: the loop runs a
+        message's calls in the order of their stops.
+        """
+        out: list[ProviderDelta] = []
+        for slot in sorted(self._calls):
+            call = self._calls[slot]
+            if call.closed:
+                continue
+            if not call.started or not call.arguments.strip():
+                break
+            try:
+                value = json.loads(call.arguments)
+            except ValueError:
+                break
+            if not isinstance(value, dict):
+                break
+            call.closed = True
+            out.append(
+                ProviderDelta(
+                    kind=ProviderDeltaKind.tool_use_stop,
+                    tool_call_id=call.call_id,
+                    tool_name=call.name,
+                    tool_input_final=value,
+                    is_block_end=True,
+                )
+            )
+        return out
+
     @property
     def has_open_calls(self) -> bool:
+        """Whether the stream has begun any tool call, closed early or not."""
         return bool(self._calls)
+
+    def generated_text(self) -> str:
+        """Everything the model wrote so far: reasoning, text, call names and arguments.
+
+        What an output estimate is made from when the stream ends before the
+        server reported its usage.
+        """
+        return "".join(self._generated)
 
     def resolved_finish(self) -> str:
         """The finish reason to report: the server's, or the one its calls imply."""
         return self.finish_reason or ("tool_calls" if self._calls else "stop")
 
     def close(self) -> list[ProviderDelta]:
-        """A ``tool_use_stop`` for every open call, in the order the calls began.
+        """A ``tool_use_stop`` for every call still open, in the order the calls began.
 
         Each stop carries the parsed arguments. Arguments that do not parse as
         they stand were cut short: the stop is flagged ``args_partial_truncated``
@@ -269,6 +346,8 @@ class StreamAssembler:
         cut_by_cap = self.resolved_finish() == "length"
         for slot in sorted(self._calls):
             call = self._calls[slot]
+            if call.closed:
+                continue
             name = call.name or "unknown"
             if not call.started:
                 out.append(ProviderDelta(kind=ProviderDeltaKind.tool_use_start, tool_call_id=call.call_id, tool_name=name))

@@ -86,6 +86,14 @@ class EventType(StrEnum):
     HISTORY_REPLACED = "history_replaced"
     RUN_SETTLED = "run_settled"
     LOOP_GUARD_FIRED = "loop_guard_fired"
+    # A model message's stream was stopped once its tool calls were past what
+    # the admission runs (``stream_tool_call_cut_enabled``). Payload
+    # ``{turn_id, kept, room, max_tool_calls_per_turn, budget_left, refused}``:
+    # the calls the message keeps, how many of them the admission runs, the two
+    # limits that room came from (``None`` for one that does not bound it), and
+    # how many kept calls are answered as not run. The calls after the cut were
+    # never read and are not counted.
+    TOOL_CALL_STREAM_CUT = "tool_call_stream_cut"
     TOOL_RESULT_EVICTED = "tool_result_evicted"
     STEER_QUEUED = "steer_queued"
     FOLLOW_UP_QUEUED = "follow_up_queued"

@@ -35,6 +35,7 @@ import json
 import re
 import time
 from collections.abc import (
+    AsyncGenerator,
     AsyncIterator,
     Awaitable,
     Callable,
@@ -76,6 +77,8 @@ from protocore.contracts.llm import (
     ProviderDeltaKind,
     ProviderFailure,
     ProviderFailureReason,
+    StreamCutNotice,
+    closing_as_stream_cut,
     provider_failure_of,
 )
 from protocore.contracts.middleware import (
@@ -3780,6 +3783,11 @@ async def _stream_one_assistant_message(
         # What the last message admitted does not carry over: the limit is per
         # message, and call ids repeat from one message to the next.
         engine._unadmitted_tool_calls = {}
+        # A message that inherits another's count — the re-ask of a cut call,
+        # or the same message entered again — is read to its end: whether it
+        # is whole or cut again decides what the admission owes it and what
+        # the message after it inherits, so its stream is never stopped early.
+        message_inherits_count = engine._message_calls_carried
         if engine._message_calls_carried:
             # The message the last one asked for again after a call it cut — or
             # the one a run re-driven in the middle of a resume enters again:
@@ -3849,6 +3857,9 @@ async def _stream_one_assistant_message(
                         current_context,
                         stream_result,
                         previous_tool_results_ready_at=tool_results_ready_at,
+                        call_cut=not (
+                            message_inherits_count or engine._message_calls_carried
+                        ),
                     ):
                         yield evt
                     retrying = engine._transient_stream_retry_count > 0
@@ -3864,11 +3875,14 @@ async def _stream_one_assistant_message(
                     _received, received_evt = await fire_lifecycle(
                         engine,
                         HookEvent.response_received,
-                        {
-                            "finish_reason": stream_result.finish_reason,
-                            "tool_call_count": len(stream_result.tool_calls),
-                            "text_length": len(stream_result.text_buffer),
-                        },
+                        _with_stream_cut(
+                            {
+                                "finish_reason": stream_result.finish_reason,
+                                "tool_call_count": len(stream_result.tool_calls),
+                                "text_length": len(stream_result.text_buffer),
+                            },
+                            stream_result,
+                        ),
                     )
                     if received_evt is not None:
                         yield received_evt
@@ -4036,16 +4050,19 @@ async def _stream_one_assistant_message(
         _turn_end, turn_end_evt = await fire_lifecycle(
             engine,
             HookEvent.turn_end,
-            {
-                "assistant_message_idx": flags.assistant_message_idx,
-                "finish_reason": stream_result.finish_reason,
-                "tool_call_count": len(
-                    stream_result.tool_calls
-                    if flags.message_closed
-                    else pending_tool_calls
-                ),
-                "terminal": flags.terminal_yielded,
-            },
+            _with_stream_cut(
+                {
+                    "assistant_message_idx": flags.assistant_message_idx,
+                    "finish_reason": stream_result.finish_reason,
+                    "tool_call_count": len(
+                        stream_result.tool_calls
+                        if flags.message_closed
+                        else pending_tool_calls
+                    ),
+                    "terminal": flags.terminal_yielded,
+                },
+                stream_result,
+            ),
         )
         if turn_end_evt is not None:
             yield turn_end_evt
@@ -4071,7 +4088,9 @@ async def _stream_one_assistant_message(
             previous_tool_results_ready_at = time.perf_counter()
             engine._unadmitted_tool_calls = {}
             end = _MessageEnd(
-                max_messages=max_messages, current_context=current_context
+                max_messages=max_messages,
+                current_context=current_context,
+                stream_cut=stream_result.stream_cut,
             )
             async for _evt in _end_message_with_results(engine, flags, policies, end):
                 yield _evt
@@ -4172,7 +4191,9 @@ async def _stream_one_assistant_message(
             previous_tool_results_ready_at = time.perf_counter()
             engine._unadmitted_tool_calls = {}
             end = _MessageEnd(
-                max_messages=max_messages, current_context=current_context
+                max_messages=max_messages,
+                current_context=current_context,
+                stream_cut=stream_result.stream_cut,
             )
             async for _evt in _end_message_with_results(engine, flags, policies, end):
                 yield _evt
@@ -4986,7 +5007,11 @@ async def _stream_one_assistant_message(
 
         # ── message_stop (tool_use) — between assistant messages ────
         previous_tool_results_ready_at = time.perf_counter()
-        end = _MessageEnd(max_messages=max_messages, current_context=current_context)
+        end = _MessageEnd(
+            max_messages=max_messages,
+            current_context=current_context,
+            stream_cut=stream_result.stream_cut,
+        )
         async for _evt in _end_message_with_results(engine, flags, policies, end):
             yield _evt
         max_messages = end.max_messages
@@ -5007,6 +5032,8 @@ class _MessageEnd:
     max_messages: int
     current_context: ContextBundle
     leave: bool = False
+    #: The run stopped reading the message, so its usage may be an estimate.
+    stream_cut: bool = False
 
 
 async def _end_message_with_results(
@@ -5023,15 +5050,20 @@ async def _end_message_with_results(
     injection sit at. A message the output cap cut and a policy closed as an
     ordinary one ends here too — it is the message that appended the most.
     """
+    stop_payload: dict[str, Any] = {
+        "turn_id": engine.turn_id(),
+        "stop_reason": "tool_use",
+        "tokens_used": _tokens_used_payload(engine),
+        "cache_hit_rate": engine.total_usage.this_turn_cache_hit_rate(),
+    }
+    if end.stream_cut:
+        # The usage of a message the run stopped reading may be its own
+        # estimate; the numbers stay numbers and this says so.
+        stop_payload["stream_cut"] = True
     yield TurnEvent(
         type=EventType.MESSAGE_STOP,
         run_id=engine.config.run_id,
-        payload={
-            "turn_id": engine.turn_id(),
-            "stop_reason": "tool_use",
-            "tokens_used": _tokens_used_payload(engine),
-            "cache_hit_rate": engine.total_usage.this_turn_cache_hit_rate(),
-        },
+        payload=stop_payload,
     )
 
     if engine.config.rc.compaction_per_iteration_enabled:
@@ -5123,11 +5155,15 @@ class _StreamAttemptResult:
         "finish_reason",
         "narration_prefix_chars",
         "reasoning_items",
+        "stream_cut",
         "tool_calls",
     )
 
     def __init__(self) -> None:
         self.finish_reason: str | None = None
+        # The stream was stopped once its calls were past what the admission
+        # runs (:class:`_StreamCallWatch`): the message is a cut one.
+        self.stream_cut: bool = False
         self.tool_calls: list[ToolCall] = []
         self._text_fragments: list[str] = []
         self._reasoning_fragments: list[str] = []
@@ -5164,8 +5200,13 @@ async def _drive_one_stream(
     result: _StreamAttemptResult,
     *,
     previous_tool_results_ready_at: float | None = None,
+    call_cut: bool = False,
 ) -> AsyncIterator[TurnEvent]:
     """Drive one provider stream + emit per-delta TurnEvents.
+
+ ``call_cut`` lets :class:`_StreamCallWatch` stop reading the stream once its
+ tool calls are past what the admission runs; the caller withholds it from a
+ message that inherits another's count.
 
  Mutates ``result`` in place so the caller can branch on
  ``finish_reason`` / ``tool_calls`` post-stream. Per the
@@ -5553,7 +5594,10 @@ async def _drive_one_stream(
     engine._request_overhead_tokens_raw = estimate_request_overhead_tokens_uncalibrated(
         request, rc
     )
-    upstream = engine.llm.stream_with_tools(request)
+    call_watch = _StreamCallWatch.for_stream(engine) if call_cut else None
+    upstream = engine.llm.stream_with_tools(
+        request if call_watch is None else call_watch.request(request)
+    )
 
     # Decide ONCE, up-front, whether this turn's visible assistant TEXT is the
     # redundant post-nudge META narration that must be suppressed from live SSE
@@ -5642,14 +5686,22 @@ async def _drive_one_stream(
     # conversation's id, and a provider that repeats an id cannot make two
     # calls one.
     call_ids = ToolCallIdAssigner(_tool_call_ids_in_use(engine, full_messages, result))
-    async for delta in _iter_with_idle_watchdog(
-        _as_provider_deltas(upstream),
+    provider_stream = _as_provider_deltas(upstream)
+    watched_stream = _iter_with_idle_watchdog(
+        provider_stream,
         idle_timeout=rc.llm_stream_idle_timeout_seconds,
         stall_threshold=rc.llm_stream_stall_threshold_seconds,
         reasoning_idle_timeout=rc.llm_stream_reasoning_idle_timeout_seconds,
         first_delta_timeout=_first_delta_budget(request, rc),
-    ):
+    )
+    deltas = watched_stream if call_watch is None else call_watch.read(watched_stream)
+    usage_read = False
+    async for delta in deltas:
         if engine.stop_requested:
+            break
+        if call_watch is not None and call_watch.cut and not call_watch.finishing(delta):
+            # The model is still writing: everything from here on is past what
+            # the admission runs, so nothing more is read.
             break
         delta = call_ids.assign(delta)
 
@@ -5687,6 +5739,7 @@ async def _drive_one_stream(
             break
 
         if delta.kind is ProviderDeltaKind.usage and delta.usage:
+            usage_read = True
             cache_read = int(
                 delta.usage.get("cache_read_input_tokens", 0)
                 or delta.usage.get("cache_read_tokens", 0)
@@ -5959,7 +6012,36 @@ async def _drive_one_stream(
             # block-model violation.
             last_block_was_tool = False
             block_idx = engine.next_block_idx()
+            if (
+                call_watch is not None
+                and delta.tool_call_id
+                and call_watch.completed(result.tool_calls[-1])
+            ):
+                # The call just completed is whole and stays. Only what the
+                # stream has already finished is read on: the usage and the
+                # finish, when they are there.
+                result.stream_cut = True
+                yield call_watch.cut_event(result.tool_calls)
             continue
+
+    if call_watch is not None and call_watch.cut:
+        # Closed as a cut, so a provider that keeps a spend ledger settles the
+        # call instead of releasing it, and says what it settled.
+        notice = StreamCutNotice()
+        with closing_as_stream_cut(notice):
+            await _close_provider_streams(deltas, watched_stream, provider_stream)
+        if result.finish_reason is None:
+            # Stopped while the model was writing: the message is one that
+            # made tool calls, and the model's own finish was never sent.
+            result.finish_reason = "tool_use"
+        if not usage_read:
+            _charge_cut_stream_usage(
+                engine,
+                result,
+                notice,
+                prompt_tokens=fitted.estimate,
+                unread=call_watch.unread_text(),
+            )
 
     # Close a still-open content block on EVERY non-``finish`` exit. The
     # ``finish``-delta branch above closes its block inline before breaking;
@@ -5984,6 +6066,296 @@ async def _drive_one_stream(
             },
         )
         open_block_kind = None
+
+
+def _stream_call_room(engine: QueryEngine) -> tuple[int, int | None] | None:
+    """How many calls of the message in flight the admission runs, or ``None``.
+
+    The two limits :func:`_calls_not_admitted` applies, read without spending
+    either: what is left of ``max_tool_calls_per_turn`` in this message and
+    what is left of the run's tool-call budget. Returned with the second
+    (``None`` when the run has no budget). ``None`` when neither
+    bounds the message, and while a wind-down is in force: its terminal call is
+    admitted wherever in the message it comes, so no call is known to be past
+    what would run. Neither quantity moves during a stream, so it is read once.
+    """
+    if _soft_stop.is_enabled(engine) and _soft_stop.is_armed(engine):
+        return None
+    per_message = engine.config.rc.max_tool_calls_per_turn
+    left_in_message = (
+        max(0, per_message - engine._message_calls_admitted) if per_message > 0 else None
+    )
+    budget_left = _tool_calls_left_in_budget(engine)
+    bounds = [bound for bound in (left_in_message, budget_left) if bound is not None]
+    if not bounds:
+        return None
+    return min(bounds), budget_left
+
+
+class _StreamCallWatch:
+    """Stops reading one model message once its tool calls are past what would run.
+
+    A model can write a hundred tool calls into one message until the output
+    cap stops it, and every call past the admission's room is generation the
+    run waits for and pays for, only to refuse it. The watch keeps the calls
+    the admission would run and the first one past them, which is answered
+    with the usual refusal so the model reads it; once that call is complete
+    the stream is stopped. Nothing the admission would run is dropped: it
+    runs the first calls of a message in the order they were asked for, and a
+    call whose arguments were cut short is not counted, so the cut comes later
+    rather than sooner.
+
+    :meth:`read` sits between the stream and the loop. It holds back the frames
+    of a call that starts once enough calls have started to fill the room, so
+    an adapter that streams every call's start before any call is complete
+    (its stops come with the finish) never shows a call that is then dropped:
+    a held call is released, whole, only if its stop arrives before the cut,
+    and dropped unseen after it. Once the cut is made the loop reads on only
+    what the stream had already finished (:meth:`finishing`): the stops of
+    calls it already shows, the usage, the finish.
+    """
+
+    __slots__ = (
+        "_budget_left",
+        "_completed",
+        "_dropped",
+        "_engine",
+        "_held",
+        "_keep",
+        "_open",
+        "_room",
+        "_started",
+        "cut",
+    )
+
+    def __init__(
+        self,
+        engine: QueryEngine,
+        room: int,
+        *,
+        budget_left: int | None,
+    ) -> None:
+        self._engine = engine
+        self._room = room
+        self._budget_left = budget_left
+        # The calls whose frames are let through: the room and one past it.
+        self._keep = room + 1
+        self._started = 0
+        self._completed = 0
+        self._open: set[str] = set()
+        self._held: dict[str, list[ProviderDelta]] = {}
+        self._dropped: list[str] = []
+        self.cut = False
+
+    @classmethod
+    def for_stream(cls, engine: QueryEngine) -> _StreamCallWatch | None:
+        """A watch for the stream about to be read, or ``None`` when nothing bounds it."""
+        if not engine.config.rc.stream_tool_call_cut_enabled:
+            return None
+        room = _stream_call_room(engine)
+        if room is None:
+            return None
+        calls, budget_left = room
+        return cls(engine, calls, budget_left=budget_left)
+
+    async def read(
+        self, stream: AsyncIterator[ProviderDelta]
+    ) -> AsyncGenerator[ProviderDelta, None]:
+        """``stream`` with the frames of the calls past the room held back.
+
+        A stream that fails after the cut ends here instead: the calls kept are
+        whole, and what failed was the part nobody was going to read.
+        """
+        try:
+            async for delta in stream:
+                for passed in self._pass(delta):
+                    yield passed
+        except Exception as exc:
+            if not self.cut:
+                raise
+            _logger.warning(
+                "DIAG query.tool_call_stream.failed_after_cut run=%s error_type=%s",
+                self._engine.config.run_id,
+                type(exc).__name__,
+            )
+
+    def _pass(self, delta: ProviderDelta) -> list[ProviderDelta]:
+        call_id = delta.tool_call_id
+        if not call_id:
+            return [delta]
+        if delta.kind is ProviderDeltaKind.tool_use_start:
+            if self.cut or self._started < self._keep:
+                # After the cut a new call means the model is still writing:
+                # let it through, and the loop stops reading at it.
+                self._started += 1
+                self._open.add(call_id)
+                return [delta]
+            self._held[call_id] = [delta]
+            return []
+        held = self._held.get(call_id)
+        if held is None:
+            if delta.kind is ProviderDeltaKind.tool_use_stop:
+                self._open.discard(call_id)
+            return [delta]
+        if delta.kind is ProviderDeltaKind.tool_use_input:
+            held.append(delta)
+            return []
+        if delta.kind is not ProviderDeltaKind.tool_use_stop:
+            return [delta]
+        del self._held[call_id]
+        if self.cut:
+            self._dropped.extend(frame.tool_input_delta or "" for frame in held)
+            return []
+        # The stop of a held call before the cut: a call before it was not
+        # counted, so this one may still be within the room. Released whole.
+        self._started += 1
+        return [*held, delta]
+
+    def request(self, request: LLMRequest) -> LLMRequest:
+        """``request`` asking the adapter to close finished calls once past the room.
+
+        Until the message has begun more calls than the room, the adapter
+        streams it exactly as it would unwatched; after that, a call it closes
+        as soon as the next one begins is what lets the stream be cut while
+        the model is still writing.
+        """
+        return request.model_copy(update={"close_finished_tool_calls_after": self._room})
+
+    def finishing(self, delta: ProviderDelta) -> bool:
+        """Whether ``delta`` is something the stream already finished, read after the cut."""
+        if delta.kind in (ProviderDeltaKind.usage, ProviderDeltaKind.finish):
+            return True
+        return (
+            delta.kind in (ProviderDeltaKind.tool_use_input, ProviderDeltaKind.tool_use_stop)
+            and delta.tool_call_id in self._open
+        )
+
+    def completed(self, call: ToolCall) -> bool:
+        """Count ``call``, just completed; ``True`` when the stream is cut after it."""
+        if self.cut or call.truncated_by_output_cap or call.args_partial_truncated:
+            return False
+        self._completed += 1
+        if self._completed > self._room:
+            self.cut = True
+        return self.cut
+
+    def unread_text(self) -> str:
+        """The arguments streamed for calls that were held back and never shown."""
+        pending = (frame.tool_input_delta or "" for held in self._held.values() for frame in held)
+        return "".join([*self._dropped, *pending])
+
+    def cut_event(self, calls: Sequence[ToolCall]) -> TurnEvent:
+        """Record the cut: a warning in the log and a ``tool_call_stream_cut`` event."""
+        engine = self._engine
+        refused = max(0, self._completed - self._room)
+        per_message = engine.config.rc.max_tool_calls_per_turn
+        payload: dict[str, Any] = {
+            "turn_id": engine.turn_id(),
+            "kept": len(calls),
+            "room": self._room,
+            "max_tool_calls_per_turn": per_message if per_message > 0 else None,
+            "budget_left": self._budget_left,
+            "refused": refused,
+        }
+        _logger.warning(
+            "DIAG query.tool_call_stream.cut run=%s turn=%s kept=%d room=%d "
+            "max_tool_calls_per_turn=%s budget_left=%s refused=%d",
+            engine.config.run_id,
+            engine.turn_id(),
+            len(calls),
+            self._room,
+            per_message,
+            "none" if self._budget_left is None else self._budget_left,
+            refused,
+        )
+        return TurnEvent(
+            type=EventType.TOOL_CALL_STREAM_CUT, run_id=engine.config.run_id, payload=payload
+        )
+
+
+def _charge_cut_stream_usage(
+    engine: QueryEngine,
+    result: _StreamAttemptResult,
+    notice: StreamCutNotice,
+    *,
+    prompt_tokens: int,
+    unread: str,
+) -> None:
+    """Charge a stream cut before its usage was read.
+
+    The output written up to the cut was generated, and is billed, whether or
+    not the provider got as far as reporting it. When the provider had the
+    server's usage and settled it on the close (``notice``), the run is
+    charged exactly that, so the run and the provider's ledger agree.
+    Otherwise it is charged the run's own estimate (one the provider recorded
+    on the notice is the provider's and is not adopted): the prompt is the
+    request's calibrated estimate, the output the estimate of the text, the reasoning
+    and the call arguments streamed. Either goes to the engine's usage and the
+    run's token ledger like a usage read from the stream; neither trains the
+    prompt calibration, which takes only what was read from a provider.
+    """
+    if notice.usage is not None and not notice.estimated:
+        reported = notice.usage
+        input_tokens = int(reported.get("input_tokens", 0))
+        output_tokens = int(reported.get("output_tokens", 0))
+        engine.total_usage.add(
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cache_read_tokens=int(reported.get("cache_read_tokens", 0)),
+            cache_creation_tokens=int(reported.get("cache_creation_input_tokens", 0)),
+        )
+        _charge_run_work_tokens(engine, input_tokens=input_tokens, output_tokens=output_tokens)
+        return
+    rc = engine.config.rc
+    written = "".join(
+        [
+            result.text_buffer,
+            result.reasoning_buffer,
+            *(
+                call.name + json.dumps(call.arguments, ensure_ascii=False)
+                for call in result.tool_calls
+            ),
+            unread,
+        ]
+    )
+    output_tokens = _estimate_tokens(written, rc) if written else 0
+    engine.total_usage.add(
+        input_tokens=prompt_tokens,
+        output_tokens=output_tokens,
+        cache_read_tokens=0,
+        cache_creation_tokens=0,
+    )
+    _charge_run_work_tokens(
+        engine, input_tokens=prompt_tokens, output_tokens=output_tokens
+    )
+    _logger.warning(
+        "DIAG query.tool_call_stream.estimated_usage run=%s turn=%s "
+        "input_tokens=%d output_tokens=%d",
+        engine.config.run_id,
+        engine.turn_id(),
+        prompt_tokens,
+        output_tokens,
+    )
+
+
+async def _close_provider_streams(*streams: object) -> None:
+    """Close each stream, outermost first, so the provider request is dropped.
+
+    A stream that cannot be closed is logged and left: the stream was already
+    abandoned, and a failure to say so to the provider is not the run's.
+    """
+    for stream in streams:
+        aclose = getattr(stream, "aclose", None)
+        if aclose is None:
+            continue
+        try:
+            await aclose()
+        except Exception as exc:
+            _logger.warning(
+                "DIAG llm_stream.close_failed error_type=%s error=%s",
+                type(exc).__name__,
+                exc,
+            )
 
 
 def _tool_call_ids_in_use(
@@ -11860,6 +12232,21 @@ def _calls_not_admitted(
     return refused
 
 
+def _with_stream_cut(
+    payload: dict[str, Any], result: _StreamAttemptResult
+) -> dict[str, Any]:
+    """``payload`` marked ``stream_cut`` when the run stopped reading the message.
+
+    The finish reason stays the provider's when the stream got as far as
+    sending one, so a length finish is still a length finish; a cut made while
+    the model was still writing reads ``tool_use``, and this mark is what says
+    the runtime ended it. A message read to its end carries no mark at all.
+    """
+    if result.stream_cut:
+        payload["stream_cut"] = True
+    return payload
+
+
 def _carry_message_calls(engine: QueryEngine) -> None:
     """Let the next message spend what is left of this one's per-message limit.
 
@@ -14130,34 +14517,45 @@ async def _as_provider_deltas(
     if inspect.iscoroutine(upstream):
         upstream = await upstream
 
-    first = None
-    async for item in upstream:
-        first = item
-        break
-
-    if first is None:
-        return
-
-    if isinstance(first, ProviderDelta):
-        yield first
+    # A caller that stops reading closes this adapter, and the streams behind
+    # it are closed with it, innermost last: the provider's own holds the
+    # request, which is dropped rather than left to the garbage collector.
+    try:
+        first = None
         async for item in upstream:
-            if isinstance(item, ProviderDelta):
-                yield item
-        return
+            first = item
+            break
 
-    if isinstance(first, LLMStreamEvent):
-        first_evt: LLMStreamEvent = first
+        if first is None:
+            return
 
-        # Chain the first event back into a synthetic stream.
-        async def _chain() -> AsyncIterator[LLMStreamEvent]:
-            yield first_evt
-            async for tail_item in upstream:
-                if isinstance(tail_item, LLMStreamEvent):
-                    yield tail_item
+        if isinstance(first, ProviderDelta):
+            yield first
+            async for item in upstream:
+                if isinstance(item, ProviderDelta):
+                    yield item
+            return
 
-        async for delta in stream_events_to_provider_deltas(_chain()):
-            yield delta
-        return
+        if isinstance(first, LLMStreamEvent):
+            first_evt: LLMStreamEvent = first
+
+            # Chain the first event back into a synthetic stream.
+            async def _chain() -> AsyncGenerator[LLMStreamEvent, None]:
+                yield first_evt
+                async for tail_item in upstream:
+                    if isinstance(tail_item, LLMStreamEvent):
+                        yield tail_item
+
+            chained = _chain()
+            converted = stream_events_to_provider_deltas(chained)
+            try:
+                async for delta in converted:
+                    yield delta
+            finally:
+                await _close_provider_streams(converted, chained)
+            return
+    finally:
+        await _close_provider_streams(upstream)
 
     # Unknown stream item — log + bail.
     _logger.warning("unknown LLM stream item type: %s", type(first).__name__)

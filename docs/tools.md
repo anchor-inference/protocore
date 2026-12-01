@@ -881,6 +881,67 @@ re-ask keeps it. Each refused call is answered with one short line (`tool_call_p
 `tool_call_budget_refusal_text`; `tool_call_fan_out_cut_text` and
 `tool_call_cut_alone_text` for a cut call), overridable per tenant.
 
+A message whose calls run past what the admission runs is not read to its end.
+A model that has fallen into a loop can write a hundred calls into one message
+until the output cap stops it, and every call past the limit is generation the
+run waits for and pays for, only to refuse it. With `stream_tool_call_cut_enabled`
+(default on) the run stops reading the stream once the calls the admission runs
+— what is left of `max_tool_calls_per_turn` and of the run's tool-call budget —
+and the first call past them are complete, and closes the provider request, so
+the model stops writing. The first call past the room is kept and answered with
+the usual refusal, so the model reads why. Nothing the admission would run is
+dropped or reordered: it runs the first calls of a message in the order they
+were asked for, the calls reach it in that order, and a call whose arguments
+were cut short is not counted, which only moves the cut later. A message within
+the limits streams exactly as it does with the setting off. Two kinds of message
+are always read to their end: one that comes while a wind-down is in force (its
+terminal call is admitted wherever it comes), and one that inherits another's
+count — the re-ask of a call the output cap cut, or the resume of the same
+message — because whether such a message is whole or cut again decides what it
+is owed and what the next one inherits.
+
+While the run watches a message it sets the request's
+`close_finished_tool_calls_after` to the room (a hint on how the stream will be
+read, outside the request's digest and manifest). Once the message has begun
+more calls than that,
+the OpenAI-compatible adapter closes a call as soon as the next one begins,
+when that call and every call before it are whole JSON objects, so the cut
+lands while the model is still writing. A call that is not whole yet (no
+arguments, or arguments in a fence or in prose, which only the end of the
+stream repairs) holds back every call after it, so the stops always leave in
+the order the calls began; the cut then lands later, at the end of the stream
+at worst. An adapter that streams every call's start first and their stops only
+with the finish is cut too, after the stream has ended: the run then reads on
+what the stream already finished, the usage and the finish, and holds back the
+frames of the calls past the room, so a reader never sees a tool block start
+that is then dropped.
+
+A cut message is closed: the next message is a new one with a limit of its
+own, exactly as after a message that ended normally, and is cut in turn if it
+runs away too. The message keeps the provider's finish reason when the stream got
+as far as sending one, so a length finish stays a length finish, and `tool_use`
+when it was stopped while the model was writing; the `response_received` and
+`turn_end` payloads of a cut message carry `stream_cut: true`, as does its
+`message_stop` (the message that ends with its tool results), whose
+`tokens_used` may be the run's estimate when the usage was never read; a message
+over calls that are all whole is not resumed as a cut one. Its usage is kept:
+what the provider reported if the run read it; otherwise, when the provider
+settled the call with the usage the server reported, the run charges that;
+otherwise it charges its estimate of the prompt and of the output streamed. It
+goes to the engine's usage and the run's token ledger. When the run closes a
+stream as a cut, the OpenAI-compatible adapter settles the call with the usage
+the server reported or, before the server reported any, with its own estimate
+(`complete` false, `estimated` true, the usage numbers only), instead of
+releasing it as a call that reported nothing; a stream closed for any other
+reason (a cancel, a retry after a stall) is released as before.
+
+A cut is logged as a warning (`DIAG query.tool_call_stream.cut`) and announced
+as a `tool_call_stream_cut` event: `kept` (the calls the message keeps), `room`
+(how many of them the admission runs), `max_tool_calls_per_turn` and
+`budget_left` (the two limits the room came from, `null` for one that does not
+bound it) and `refused` (the kept calls answered as not run). The calls after
+the cut were never read and are not counted.
+
 ### Why per-message clipping is discouraged
 
 `tool_retrieval_top_k` still clips the surface to the tools that best match the

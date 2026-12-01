@@ -32,8 +32,44 @@ from protocore.tests_support.adapters import InMemoryLLMProvider
 from .conftest import ScenarioFactory, ScriptedTool, classified, default_rc
 
 
+@pytest.fixture(params=[True, False], ids=["cut-on", "cut-off"])
+def cut_on(request: pytest.FixtureRequest) -> bool:
+    """Every scenario here runs twice: with the stream cut on (the default) and off.
+
+    A message that runs past its limit is not read to the end with the cut on,
+    so the calls after the first refused one are never in it; what ran must be
+    the same either way. Where a test pins what the reader sees of the unread
+    calls, it says so for each setting.
+    """
+    return bool(request.param)
+
+
+@pytest.fixture
+def scenario(scenario: ScenarioFactory, cut_on: bool) -> ScenarioFactory:
+    def build(**overrides: Any) -> Any:
+        rc = overrides.pop("rc", None) or default_rc()
+        return scenario(
+            rc=rc.model_copy(update={"stream_tool_call_cut_enabled": cut_on}), **overrides
+        )
+
+    return build
+
+
+def _closed_or_cut(run: Any, *, cut_on: bool) -> bool:
+    """A fan-out past its limit: closed after the output cap cut it, or not read to the end."""
+    closed = "tool_call_fan_out_closed" in run.state_reasons()
+    cut = bool(run.events_of(EventType.TOOL_CALL_STREAM_CUT))
+    return (cut and not closed) if cut_on else (closed and not cut)
+
+
+def _kept(ids: Sequence[str], *, room: int, cut_on: bool) -> list[str]:
+    """The calls a message past its room keeps: all of them, or with the cut on
+    the room and the one past it, whose refusal the model reads."""
+    return list(ids[: room + 1]) if cut_on else list(ids)
+
+
 async def test_calls_past_the_per_message_cap_are_answered_but_not_run(
-    scenario: ScenarioFactory,
+    scenario: ScenarioFactory, cut_on: bool
 ) -> None:
     note = ScriptedTool(tool_name="Note", description="record a note")
     run = scenario(tools=[note], rc=default_rc(max_tool_calls_per_turn=2))
@@ -45,8 +81,9 @@ async def test_calls_past_the_per_message_cap_are_answered_but_not_run(
 
     assert note.invocations == [{"v": "0"}, {"v": "1"}]
     results = run.tool_results()
-    assert [result.tool_call_id for result in results] == [f"n-{i}" for i in range(5)]
-    assert [result.is_error for result in results] == [False, False, True, True, True]
+    answered = _kept([f"n-{i}" for i in range(5)], room=2, cut_on=cut_on)
+    assert [result.tool_call_id for result in results] == answered
+    assert [result.is_error for result in results] == [False, False] + [True] * (len(answered) - 2)
     assert results[-1].content == "Not run: per-message tool call limit (2) reached."
     # Every call is paired, so the next request went out and the run finished.
     assert len(run.requests) == 2
@@ -114,7 +151,7 @@ def _error_kinds(run: Any) -> dict[str, str]:
 
 
 async def test_a_length_cut_fan_out_obeys_the_per_message_cap(
-    scenario: ScenarioFactory,
+    scenario: ScenarioFactory, cut_on: bool
 ) -> None:
     note = ScriptedTool(tool_name="Note", description="record a note")
     run = scenario(tools=[note], rc=default_rc(max_tool_calls_per_turn=4))
@@ -127,10 +164,13 @@ async def test_a_length_cut_fan_out_obeys_the_per_message_cap(
 
     assert note.invocations == [{"v": str(i)} for i in range(4)]
     results = run.tool_results()
-    assert [r.tool_call_id for r in results] == [f"n-{i}" for i in range(30)] + ["n-cut"]
+    answered = _kept([f"n-{i}" for i in range(30)] + ["n-cut"], room=4, cut_on=cut_on)
+    assert [r.tool_call_id for r in results] == answered
     kinds = _error_kinds(run)
-    assert {kinds[f"n-{i}"] for i in range(4, 30)} == {"tool_call_cap"}
-    assert kinds["n-cut"] == "tool_call_truncated"
+    assert {kinds[i] for i in answered[4:] if i != "n-cut"} == {"tool_call_cap"}
+    # Read to its end, the message holds the call the output cap cut; with the
+    # cut on the stream stopped long before the model got to it.
+    assert kinds.get("n-cut") == (None if cut_on else "tool_call_truncated")
     assert "per-message tool call limit (4)" in results[4].content
     # Every call is answered, so the next request went out and the run ended.
     assert len(run.requests) == 2
@@ -138,7 +178,7 @@ async def test_a_length_cut_fan_out_obeys_the_per_message_cap(
 
 
 async def test_a_stop_cut_fan_out_obeys_the_per_message_cap(
-    scenario: ScenarioFactory,
+    scenario: ScenarioFactory, cut_on: bool
 ) -> None:
     """The recovery for a call cut under an ordinary finish is held to it too."""
     note = ScriptedTool(tool_name="Note", description="record a note")
@@ -152,17 +192,16 @@ async def test_a_stop_cut_fan_out_obeys_the_per_message_cap(
 
     assert note.invocations == [{"v": str(i)} for i in range(4)]
     kinds = _error_kinds(run)
-    assert {kinds[f"n-{i}"] for i in range(4, 9)} == {"tool_call_cap"}
-    assert kinds["n-cut"] == "tool_call_truncated"
+    answered = _kept([f"n-{i}" for i in range(9)] + ["n-cut"], room=4, cut_on=cut_on)
+    assert {kinds[i] for i in answered[4:] if i != "n-cut"} == {"tool_call_cap"}
+    assert kinds.get("n-cut") == (None if cut_on else "tool_call_truncated")
     # The cut call is taught first, the siblings are answered after it.
-    assert sorted(r.tool_call_id for r in run.tool_results()) == sorted(
-        [f"n-{i}" for i in range(9)] + ["n-cut"]
-    )
+    assert sorted(r.tool_call_id for r in run.tool_results()) == sorted(answered)
     assert run.history_texts()[-1] == "done"
 
 
 async def test_a_batch_is_trimmed_to_what_the_run_budget_has_left(
-    scenario: ScenarioFactory,
+    scenario: ScenarioFactory, cut_on: bool
 ) -> None:
     note = ScriptedTool(tool_name="Note", description="record a note")
     run = scenario(
@@ -178,7 +217,9 @@ async def test_a_batch_is_trimmed_to_what_the_run_budget_has_left(
     assert [call["v"] for call in note.invocations] == ["e0", "e1", "e2", "0", "1"]
     assert run.engine._tool_call_ledger_seq == 5
     refused = [r for r in run.tool_results() if r.tool_call_id.startswith("b-")][2:]
-    assert [r.tool_call_id for r in refused] == ["b-2", "b-3", "b-4", "b-5"]
+    assert [r.tool_call_id for r in refused] == _kept(
+        ["b-2", "b-3", "b-4", "b-5"], room=0, cut_on=cut_on
+    )
     assert all(
         r.is_error and r.content == "Not run: tool-call budget for this run is spent."
         for r in refused
@@ -192,7 +233,7 @@ async def test_a_batch_is_trimmed_to_what_the_run_budget_has_left(
 
 
 async def test_a_parallel_batch_is_trimmed_to_the_budget_left(
-    scenario: ScenarioFactory,
+    scenario: ScenarioFactory, cut_on: bool
 ) -> None:
     live = {"now": 0, "peak": 0}
 
@@ -230,8 +271,9 @@ async def test_a_parallel_batch_is_trimmed_to_the_budget_left(
     assert live["peak"] == 3
     assert sorted(call["v"] for call in read.invocations[2:]) == ["0", "1", "2"]
     batch = [r for r in run.tool_results() if r.tool_call_id.startswith("p-")]
-    assert [r.tool_call_id for r in batch] == [f"p-{i}" for i in range(10)]
-    assert [r.is_error for r in batch] == [False] * 3 + [True] * 7
+    answered = _kept([f"p-{i}" for i in range(10)], room=3, cut_on=cut_on)
+    assert [r.tool_call_id for r in batch] == answered
+    assert [r.is_error for r in batch] == [False] * 3 + [True] * (len(answered) - 3)
     assert run.engine._tool_call_ledger_seq == 5
 
 
@@ -386,7 +428,7 @@ async def test_with_the_wind_down_off_the_budget_trims_nothing(
 
 
 async def test_a_message_of_whitespace_and_calls_is_a_fan_out(
-    scenario: ScenarioFactory,
+    scenario: ScenarioFactory, cut_on: bool
 ) -> None:
     """Whitespace ahead of the calls is not prose a resume could carry on from."""
     note = ScriptedTool(tool_name="Note", description="record a note")
@@ -398,14 +440,16 @@ async def test_a_message_of_whitespace_and_calls_is_a_fan_out(
 
     await run.run("note")
 
-    assert "tool_call_fan_out_closed" in run.state_reasons()
+    # Read to its end, the message is a fan-out the output cap cut and is
+    # closed as one; with the cut on it is stopped at its first refused call.
+    assert _closed_or_cut(run, cut_on=cut_on)
     assert run.engine._max_output_recovery_count == 0
     assert len(run.events_of(EventType.MESSAGE_START)) == 2
     assert len(note.invocations) == 3
 
 
 async def test_a_message_with_prose_is_closed_when_the_budget_refused_its_calls(
-    scenario: ScenarioFactory,
+    scenario: ScenarioFactory, cut_on: bool
 ) -> None:
     """Every sibling a resume asked for would be refused again, so none is made."""
     note = ScriptedTool(tool_name="Note", description="record a note")
@@ -421,7 +465,7 @@ async def test_a_message_with_prose_is_closed_when_the_budget_refused_its_calls(
     await run.run("note")
 
     assert len(note.invocations) == 6
-    assert "tool_call_fan_out_closed" in run.state_reasons()
+    assert _closed_or_cut(run, cut_on=cut_on)
     assert "soft_stop_notified" in run.state_reasons()
     resumes = [
         message
@@ -434,7 +478,7 @@ async def test_a_message_with_prose_is_closed_when_the_budget_refused_its_calls(
 
 
 async def test_a_closed_fan_out_ends_through_the_shared_end_of_message(
-    scenario: ScenarioFactory,
+    scenario: ScenarioFactory, cut_on: bool
 ) -> None:
     """The message that appended the most is compacted before the next request."""
     note = ScriptedTool(tool_name="Note", description="record a note")
@@ -450,8 +494,13 @@ async def test_a_closed_fan_out_ends_through_the_shared_end_of_message(
     await run.run("note")
 
     reasons = run.state_reasons()
-    assert "tool_call_fan_out_closed" in reasons
-    assert any(reason.startswith("compaction_triggered:proactive_per_iteration") for reason in reasons)
+    assert _closed_or_cut(run, cut_on=cut_on)
+    if not cut_on:
+        # A hundred and twenty-eight results are what fill the window; the
+        # cut message holds eight.
+        assert any(
+            reason.startswith("compaction_triggered:proactive_per_iteration") for reason in reasons
+        )
     # Exactly one message_stop per message: the closed one does not add a second.
     stops = [evt.payload.get("stop_reason") for evt in run.events_of(EventType.MESSAGE_STOP)]
     assert stops.count("tool_use") == 6
@@ -504,7 +553,7 @@ async def test_a_call_cut_under_an_ordinary_finish_lets_a_queued_steer_in(
 
 
 async def test_a_128_call_length_cut_runs_at_most_the_budget_and_does_not_blow_the_window(
-    scenario: ScenarioFactory,
+    scenario: ScenarioFactory, cut_on: bool
 ) -> None:
     note = ScriptedTool(tool_name="Note", description="record a note", content=_RESULT)
     run = scenario(
@@ -522,23 +571,26 @@ async def test_a_128_call_length_cut_runs_at_most_the_budget_and_does_not_blow_t
     assert len(note.invocations) == 12
     assert run.engine._tool_call_ledger_seq == 12
     batch = [r for r in run.tool_results() if r.tool_call_id.startswith("n-")]
-    assert [r.tool_call_id for r in batch] == [f"n-{i}" for i in range(127)] + ["n-cut"]
+    answered = _kept([f"n-{i}" for i in range(127)] + ["n-cut"], room=7, cut_on=cut_on)
+    assert [r.tool_call_id for r in batch] == answered
     kinds = _error_kinds(run)
     assert [kinds.get(f"n-{i}") for i in range(7)] == [None] * 7
-    assert {kinds[f"n-{i}"] for i in range(7, 127)} == {"tool_call_cap"}
-    assert kinds["n-cut"] == "tool_call_truncated"
+    refused = [i for i in answered[7:] if i != "n-cut"]
+    assert {kinds[i] for i in refused} == {"tool_call_cap"}
+    assert kinds.get("n-cut") == (None if cut_on else "tool_call_truncated")
     # What the model reads for 120 refusals is a line each, not a paragraph.
-    refused_chars = sum(len(r.content) for r in batch[7:127])
-    assert refused_chars < 120 * 60
+    refused_chars = sum(len(r.content) for r in batch[7 : 7 + len(refused)])
+    assert refused_chars < len(refused) * 60
     # English only, in every default a tenant has not overridden.
     assert "".join(r.content for r in batch).isascii()
     reasons = run.state_reasons()
     assert "soft_stop_tools_withdrawn" in reasons
-    assert any(reason.startswith("compaction_triggered:proactive") for reason in reasons)
+    if not cut_on:
+        assert any(reason.startswith("compaction_triggered:proactive") for reason in reasons)
     assert not any("reactive" in reason for reason in reasons)
     assert run.history_texts()[-1] == "done"
     # Telemetry: every refusal the budget made is in the run's refused tally.
-    assert run.engine.refused_tool_calls_count == 120
+    assert run.engine.refused_tool_calls_count == len(refused)
     # One stop per message: five single calls, the closed fan-out, the answer.
     stops = [evt.payload.get("stop_reason") for evt in run.events_of(EventType.MESSAGE_STOP)]
     assert stops[:6] == ["tool_use"] * 6
@@ -546,7 +598,7 @@ async def test_a_128_call_length_cut_runs_at_most_the_budget_and_does_not_blow_t
 
 
 async def test_the_turn_end_of_a_closed_fan_out_counts_its_calls(
-    scenario: ScenarioFactory,
+    scenario: ScenarioFactory, cut_on: bool
 ) -> None:
     registry = HookManager()
     ends: list[dict[str, Any]] = []
@@ -567,8 +619,16 @@ async def test_the_turn_end_of_a_closed_fan_out_counts_its_calls(
 
     await run.run("note")
 
-    assert ends[0]["finish_reason"] == "length"
-    assert ends[0]["tool_call_count"] == 10
+    if cut_on:
+        # Stopped while the model was still writing: no finish was ever sent,
+        # and the mark says the runtime ended the message.
+        assert ends[0]["finish_reason"] == "tool_use"
+        assert ends[0]["stream_cut"] is True
+        assert ends[0]["tool_call_count"] == 5
+    else:
+        assert ends[0]["finish_reason"] == "length"
+        assert "stream_cut" not in ends[0]
+        assert ends[0]["tool_call_count"] == 10
 
 
 # ---------------------------------------------------------------------------
@@ -577,7 +637,7 @@ async def test_the_turn_end_of_a_closed_fan_out_counts_its_calls(
 
 
 async def test_refused_calls_of_a_recovery_walk_are_not_charged_to_the_breaker(
-    scenario: ScenarioFactory,
+    scenario: ScenarioFactory, cut_on: bool
 ) -> None:
     for stop_reason in ("length", "end_turn"):
         note = ScriptedTool(tool_name="Note", description="record a note")
@@ -593,14 +653,14 @@ async def test_refused_calls_of_a_recovery_walk_are_not_charged_to_the_breaker(
         await run.run("note")
 
         assert len(note.invocations) == 3
-        assert len(_error_kinds(run)) == 10
+        assert len(_error_kinds(run)) == (1 if cut_on else 10)
         assert run.engine.run_state.consecutive_error is None
         assert run.engine._circuit_broken_tools == set()
         assert run.engine._circuit_breaker_streak is None
 
 
 async def test_the_per_message_limit_holds_across_the_streams_of_one_message(
-    scenario: ScenarioFactory,
+    scenario: ScenarioFactory, cut_on: bool
 ) -> None:
     """A recovery that re-asks for the message spends what is left of its limit."""
     note = ScriptedTool(tool_name="Note", description="record a note")
@@ -619,6 +679,15 @@ async def test_the_per_message_limit_holds_across_the_streams_of_one_message(
 
     await run.run("note")
 
+    if cut_on:
+        # Cut at its first refused call, the first message never reaches the
+        # call the output cap cuts, so nothing is resumed: the second message
+        # is a new one with a limit of its own, and is cut the same way.
+        assert len(note.invocations) == 8
+        assert len(run.events_of(EventType.TOOL_CALL_STREAM_CUT)) == 2
+        assert "tool_call_truncation_recovery" not in run.state_reasons()
+        assert run.history_texts()[-1] == "done"
+        return
     # The first stream ran four; the resume found none left, so every call it
     # asked for was refused and the message closed instead of resuming again.
     assert len(note.invocations) == 4
@@ -785,6 +854,7 @@ async def test_the_refusal_texts_are_run_constants_a_tenant_overrides(
     contents = {r.tool_call_id: r.content for r in run.tool_results()}
     assert contents["a-2"] == "slow down, 2 per message (Note)"
     assert contents["b-1"] == "the 3 calls are gone (Note)"
+    assert [call["v"] for call in note.invocations] == ["0", "1", "0"]
 
 
 async def test_an_overridden_fan_out_cut_text_is_used_and_an_empty_one_restores_the_default(
@@ -818,7 +888,7 @@ async def test_an_overridden_fan_out_cut_text_is_used_and_an_empty_one_restores_
 
 
 async def test_a_128_call_stop_cut_runs_at_most_the_budget_and_does_not_blow_the_window(
-    scenario: ScenarioFactory,
+    scenario: ScenarioFactory, cut_on: bool
 ) -> None:
     note = ScriptedTool(tool_name="Note", description="record a note", content=_RESULT)
     run = scenario(
@@ -837,19 +907,24 @@ async def test_a_128_call_stop_cut_runs_at_most_the_budget_and_does_not_blow_the
     assert len(note.invocations) == 12
     assert run.engine._tool_call_ledger_seq == 12
     kinds = _error_kinds(run)
-    assert {kinds[f"n-{i}"] for i in range(7, 127)} == {"tool_call_cap"}
-    assert kinds["n-cut"] == "tool_call_truncated"
+    answered = _kept([f"n-{i}" for i in range(127)] + ["n-cut"], room=7, cut_on=cut_on)
+    refused = [i for i in answered[7:] if i != "n-cut"]
+    assert {kinds[i] for i in refused} == {"tool_call_cap"}
+    assert kinds.get("n-cut") == (None if cut_on else "tool_call_truncated")
     reasons = run.state_reasons()
     # The message ends where every message that made tool calls ends: it is
     # compacted before the next request, so the window is never exceeded.
-    assert any(reason.startswith("compaction_triggered:proactive_per_iteration") for reason in reasons)
+    if not cut_on:
+        assert any(
+            reason.startswith("compaction_triggered:proactive_per_iteration") for reason in reasons
+        )
     assert not any("reactive" in reason for reason in reasons)
     assert "soft_stop_tools_withdrawn" in reasons
     # One stop per message; the cut message did not add a second one of its own.
     stops = [evt.payload.get("stop_reason") for evt in run.events_of(EventType.MESSAGE_STOP)]
     assert stops.count("tool_use") == 6
     assert len(stops) == len(run.events_of(EventType.MESSAGE_START))
-    assert run.engine.refused_tool_calls_count == 120
+    assert run.engine.refused_tool_calls_count == len(refused)
     assert run.history_texts()[-1] == "final answer"
 
 
@@ -1108,7 +1183,7 @@ async def test_a_run_re_driven_in_the_middle_of_a_length_cut_resume_keeps_the_co
 
 
 async def test_a_cut_write_with_no_body_is_resumed_in_chunks_even_when_the_budget_refused_its_siblings(
-    scenario: ScenarioFactory,
+    scenario: ScenarioFactory, cut_on: bool
 ) -> None:
     from protocore.contracts.types import ToolParameterSchema
 
@@ -1144,6 +1219,13 @@ async def test_a_cut_write_with_no_body_is_resumed_in_chunks_even_when_the_budge
 
     reasons = run.state_reasons()
     assert len(note.invocations) == 3
+    if cut_on:
+        # The fourth note is past the budget, so the stream stops there and
+        # the model never gets to the write: there is nothing to resume.
+        assert run.events_of(EventType.TOOL_CALL_STREAM_CUT)
+        assert "tool_call_truncation_recovery" not in reasons
+        assert [r.tool_call_id for r in run.tool_results()] == [f"n-{i}" for i in range(4)]
+        return
     # The budget refused two siblings, and the write is still resumed rather
     # than answered as if the message had made too many calls.
     assert "tool_call_fan_out_closed" not in reasons
@@ -1160,7 +1242,7 @@ async def test_a_cut_write_with_no_body_is_resumed_in_chunks_even_when_the_budge
 
 @pytest.mark.parametrize("prose", [True, False])
 async def test_a_cut_write_with_a_body_is_salvaged_when_the_budget_refused_its_siblings(
-    scenario: ScenarioFactory, prose: bool
+    scenario: ScenarioFactory, prose: bool, cut_on: bool
 ) -> None:
     """The bytes the model already wrote are landed, not answered as too many calls."""
     from .test_long_file_convergence import (
@@ -1189,6 +1271,15 @@ async def test_a_cut_write_with_a_body_is_salvaged_when_the_budget_refused_its_s
 
     reasons = run.state_reasons()
     assert len(HEADER) == 1_000
+    if cut_on:
+        # The second read is past the budget, so the stream stops there: the
+        # model never writes the call the output cap would have cut, and no
+        # byte of it exists to land.
+        assert TARGET not in files
+        assert run.events_of(EventType.TOOL_CALL_STREAM_CUT)
+        assert _error_kinds(run)["r-2"] == "tool_call_cap"
+        assert run.history_texts()[-1] == "done"
+        return
     assert files[TARGET] == HEADER
     assert "longfile_truncation_salvaged_write" in reasons
     assert "tool_call_fan_out_closed" not in reasons
@@ -1275,7 +1366,7 @@ async def test_a_closed_fan_out_settles_the_recovery_budget_before_the_next_mess
 
 
 async def test_a_subagent_is_held_to_its_own_tool_call_budget(
-    scenario: ScenarioFactory,
+    scenario: ScenarioFactory, cut_on: bool
 ) -> None:
     note = ScriptedTool(tool_name="Note", description="record a note")
     run = scenario(
@@ -1298,7 +1389,8 @@ async def test_a_subagent_is_held_to_its_own_tool_call_budget(
     assert len(note.invocations) == 4
     assert run.engine._tool_call_ledger_seq == 4
     kinds = _error_kinds(run)
-    assert {kinds[f"b-{i}"] for i in range(4, 9)} == {"tool_call_cap"}
+    answered = _kept([f"b-{i}" for i in range(9)], room=4, cut_on=cut_on)
+    assert {kinds[i] for i in answered[4:]} == {"tool_call_cap"}
     assert "Not run: tool-call budget for this run is spent." in [
         r.content for r in run.tool_results()
     ]
@@ -1306,7 +1398,7 @@ async def test_a_subagent_is_held_to_its_own_tool_call_budget(
 
 
 async def test_a_closed_fan_out_with_a_parked_sibling_waits_for_the_decision(
-    scenario: ScenarioFactory,
+    scenario: ScenarioFactory, cut_on: bool
 ) -> None:
     from .conftest import require_approval
 
@@ -1328,9 +1420,9 @@ async def test_a_closed_fan_out_with_a_parked_sibling_waits_for_the_decision(
     assert "n-0" not in answered
     # The other admitted siblings ran and the ones past the limit were answered
     # as not run, all in the model's order.
-    assert [i for i in answered if i.startswith("n-") and i != "n-cut"] == [
-        "n-1", "n-2", "n-3", "n-4"
-    ]
+    assert [i for i in answered if i.startswith("n-") and i != "n-cut"] == _kept(
+        ["n-1", "n-2", "n-3", "n-4"], room=2, cut_on=cut_on
+    )
     assert _error_kinds(run)["n-3"] == "tool_call_cap"
 
 

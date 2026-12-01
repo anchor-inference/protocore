@@ -10,8 +10,10 @@ make it with:
   rate, and gives an upper-bound estimate before a call is sent.
 * :class:`ISpendAdmission` is asked before every call (``reserve``, with an
   estimate) and told afterwards how it ended: ``settle`` with the usage the
-  server reported, or ``release`` when no usage ever came (the server refused,
-  the stream broke, the caller stopped reading). Refusing is raising
+  server reported (or, for a stream the loop cut after the model had begun
+  to write, the adapter's estimate of it), or ``release`` when no usage ever
+  came (the server refused, the stream broke, the caller stopped reading).
+  Refusing is raising
   :class:`SpendRefused`, which reaches the loop as a ``budget`` failure: every
   rung of the chain meets the same cap, so nothing retries it or moves past it.
 
@@ -155,13 +157,18 @@ class SpendSettlement:
     ``None``. ``complete`` is ``False`` when the server reported no token
     counts at all: the call was made and may have been billed, but the usage
     says nothing about how much, so a host usually keeps the reservation as
-    spent rather than settle it at zero.
+    spent rather than settle it at zero. A stream the loop cut while the
+    model was still writing (it stopped reading once the message's tool calls
+    were past what would run) is settled incomplete too, with ``estimated``
+    set, ``raw`` empty and the adapter's estimate of the prompt and of the
+    output written so far in ``usage``, which stays numbers only.
     """
 
     usage: Mapping[str, Any]
     raw: Mapping[str, Any] = field(default_factory=dict)
     cost_usd: float | None = None
     complete: bool = True
+    estimated: bool = False
 
 
 class SpendEnd(StrEnum):
@@ -204,7 +211,9 @@ class ISpendAdmission(Protocol):
         ...
 
     async def settle(self, reservation: str, settlement: SpendSettlement) -> None:
-        """The call finished and the server reported its usage (possibly incomplete)."""
+        """The call finished and the server reported its usage (possibly incomplete),
+        or the loop cut a stream the model had begun to write
+        (``settlement.estimated`` set when the server had reported nothing)."""
         ...
 
     async def release(self, reservation: str, *, outcome: SpendEnd, detail: str) -> None:
