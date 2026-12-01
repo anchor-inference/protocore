@@ -43,7 +43,7 @@ exhaustively and reused across products.
 ## Install
 
 ```bash
-pip install protocore==2.0.0b7
+pip install protocore==2.0.0b8
 ```
 
 Name the version explicitly. The published release is a pre-release, and pip
@@ -63,9 +63,9 @@ Python ≥ 3.12. Runtime dependencies are `pydantic`, `jinja2`, and
 ### Extras
 
 ```bash
-pip install "protocore[testing]==2.0.0b7"   # run the conformance suites against your adapters
-pip install "protocore[openai]==2.0.0b7"    # the reference chat-completions adapter
-pip install "protocore[mcp]==2.0.0b7"       # an MCP server's tools as core tools
+pip install "protocore[testing]==2.0.0b8"   # run the conformance suites against your adapters
+pip install "protocore[openai]==2.0.0b8"    # the reference chat-completions adapter
+pip install "protocore[mcp]==2.0.0b8"       # an MCP server's tools as core tools
 ```
 
 `testing` adds a test runner and nothing more. `protocore.conformance` is a

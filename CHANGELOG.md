@@ -6,6 +6,8 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+## [2.0.0b8] - 2026-12-01
+
 ### Fixed
 
 - **A runaway batch of tool calls is not read to its end.** A model can write
