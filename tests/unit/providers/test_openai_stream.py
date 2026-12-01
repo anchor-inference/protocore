@@ -1,7 +1,10 @@
 """Recorded chat-completions streams, through the adapter, as the loop sees them."""
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncIterator
+
+import pytest
 
 from protocore.conformance import assert_adapter_failure
 from protocore.contracts.llm import LLMError, ProviderDeltaKind, ProviderFailureReason
@@ -254,6 +257,168 @@ def test_calls_numbered_alike_are_told_apart_by_id() -> None:
     assert [(stop.tool_call_id, stop.tool_name) for stop in stops] == [("a", "One"), ("b", "Two")]
 
 
+def _fragment(index: int, call_id: str | None, name: str | None, arguments: str) -> dict[str, object]:
+    function: dict[str, str] = {"arguments": arguments}
+    if name is not None:
+        function["name"] = name
+    fragment: dict[str, object] = {"index": index, "function": function}
+    if call_id is not None:
+        fragment["id"] = call_id
+    return {"choices": [{"delta": {"tool_calls": [fragment]}}]}
+
+
+@pytest.mark.parametrize("after", [None, 3])
+def test_within_the_count_every_stop_comes_with_the_end(after: int | None) -> None:
+    assembler = StreamAssembler(close_finished_calls_after=after)
+    deltas = []
+    for index, call_id in enumerate("abc"):
+        deltas += assembler.feed(_fragment(index, call_id, "A", "{}"))
+    assert K.tool_use_stop not in [delta.kind for delta in deltas]
+    assert [stop.tool_call_id for stop in assembler.close()] == ["a", "b", "c"]
+
+
+def test_finished_calls_close_once_more_than_the_count_have_begun() -> None:
+    assembler = StreamAssembler(close_finished_calls_after=2)
+    deltas = assembler.feed(_fragment(0, "a", "A", "{}"))
+    deltas += assembler.feed(_fragment(1, "b", "B", "{}"))
+    assert K.tool_use_stop not in [delta.kind for delta in deltas]
+
+    third = assembler.feed(_fragment(2, "c", "C", "{}"))
+
+    assert [(delta.kind, delta.tool_call_id) for delta in third] == [
+        (K.tool_use_stop, "a"),
+        (K.tool_use_stop, "b"),
+        (K.tool_use_start, "c"),
+        (K.tool_use_input, "c"),
+    ]
+    fourth = assembler.feed(_fragment(3, "d", "D", "{}"))
+    assert (fourth[0].kind, fourth[0].tool_call_id) == (K.tool_use_stop, "c")
+
+
+def test_a_call_is_closed_as_soon_as_the_next_one_begins() -> None:
+    assembler = StreamAssembler(close_finished_calls_after=0)
+    first = assembler.feed(_fragment(0, "a", "Read", '{"path": '))
+    first += assembler.feed(_fragment(0, None, None, '"x.py"}'))
+    assert [delta.kind for delta in first] == [K.tool_use_start, K.tool_use_input, K.tool_use_input]
+
+    second = assembler.feed(_fragment(1, "b", "List", "{}"))
+
+    assert [(delta.kind, delta.tool_call_id) for delta in second] == [
+        (K.tool_use_stop, "a"),
+        (K.tool_use_start, "b"),
+        (K.tool_use_input, "b"),
+    ]
+    assert second[0].tool_input_final == {"path": "x.py"}
+    assert not second[0].args_partial_truncated
+    assert assembler.has_open_calls
+    # It reads as it always did: a call has begun and the stream has not been closed.
+    lone = StreamAssembler(close_finished_calls_after=0)
+    lone.feed(_fragment(0, "a", "Read", "{}"))
+    assert lone.has_open_calls
+    rest = assembler.close()
+    assert [(delta.kind, delta.tool_call_id) for delta in rest] == [(K.tool_use_stop, "b")]
+    assert not assembler.has_open_calls
+    assert assembler.resolved_finish() == "tool_calls"
+
+
+def test_a_call_whose_arguments_are_not_whole_yet_stays_open_until_the_end() -> None:
+    assembler = StreamAssembler(close_finished_calls_after=0)
+    assembler.feed(_fragment(0, "a", "Read", '{"path": "x'))
+    assert [delta.kind for delta in assembler.feed(_fragment(1, "b", "List", "{}"))] == [
+        K.tool_use_start,
+        K.tool_use_input,
+    ]
+    # A server that interleaves sends the rest of the first call afterwards.
+    assembler.feed(_fragment(0, None, None, '.py"}'))
+    stops = assembler.close()
+    assert [(stop.tool_call_id, stop.tool_input_final) for stop in stops] == [
+        ("a", {"path": "x.py"}),
+        ("b", {}),
+    ]
+
+
+def test_a_value_that_is_not_an_object_and_a_call_with_no_arguments_wait_for_the_end() -> None:
+    assembler = StreamAssembler(close_finished_calls_after=0)
+    assembler.feed(_fragment(0, "a", "A", "[1]"))
+    assembler.feed(_fragment(1, "b", "B", ""))
+    assert [delta.kind for delta in assembler.feed(_fragment(2, "c", "C", "{}"))] == [
+        K.tool_use_start,
+        K.tool_use_input,
+    ]
+    assert [stop.tool_call_id for stop in assembler.close() if stop.kind is K.tool_use_stop] == ["a", "b", "c"]
+
+
+@pytest.mark.parametrize(
+    ("first", "parsed"),
+    [("", {}), ('```json\n{"v": 0}\n```', {"v": 0}), ('Arguments: {"v": 0}', {"v": 0})],
+    ids=["empty", "fenced", "wrapped"],
+)
+def test_no_call_closes_before_an_earlier_one_that_is_not_whole(first: str, parsed: dict[str, int]) -> None:
+    assembler = StreamAssembler(close_finished_calls_after=0)
+    deltas = assembler.feed(_fragment(0, "a", "A", first))
+    for index, call_id in enumerate("bcd", start=1):
+        deltas += assembler.feed(_fragment(index, call_id, "B", "{}"))
+    # The first call blocks every later one: nothing is closed early.
+    assert K.tool_use_stop not in [delta.kind for delta in deltas]
+
+    stops = [delta for delta in assembler.close() if delta.kind is K.tool_use_stop]
+
+    assert [stop.tool_call_id for stop in stops] == ["a", "b", "c", "d"]
+    assert stops[0].tool_input_final == parsed
+    assert not stops[0].args_partial_truncated
+
+
+def test_calls_close_in_order_once_the_earlier_one_is_whole() -> None:
+    assembler = StreamAssembler(close_finished_calls_after=0)
+    deltas = assembler.feed(_fragment(0, "a", "A", '{"v": '))
+    deltas += assembler.feed(_fragment(1, "b", "B", "{}"))
+    assert K.tool_use_stop not in [delta.kind for delta in deltas]
+    # The rest of the first call arrives after the second began.
+    assembler.feed(_fragment(0, None, None, "0}"))
+
+    third = assembler.feed(_fragment(2, "c", "C", "{}"))
+
+    assert [(delta.kind, delta.tool_call_id) for delta in third] == [
+        (K.tool_use_stop, "a"),
+        (K.tool_use_stop, "b"),
+        (K.tool_use_start, "c"),
+        (K.tool_use_input, "c"),
+    ]
+    assert third[0].tool_input_final == {"v": 0}
+    assert [stop.tool_call_id for stop in assembler.close()] == ["c"]
+
+
+def test_a_call_with_no_name_yet_blocks_the_later_ones() -> None:
+    assembler = StreamAssembler(close_finished_calls_after=0)
+    assembler.feed({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": "{}"}}]}}]})
+    deltas = assembler.feed(_fragment(1, "b", "B", "{}"))
+    deltas += assembler.feed(_fragment(2, "c", "C", "{}"))
+    assert K.tool_use_stop not in [delta.kind for delta in deltas]
+
+    closing = assembler.close()
+
+    stops = [delta.tool_call_id for delta in closing if delta.kind is K.tool_use_stop]
+    assert stops[1:] == ["b", "c"]
+    assert closing[0].kind is K.tool_use_start
+
+
+def test_arguments_for_a_call_already_closed_are_dropped() -> None:
+    assembler = StreamAssembler(close_finished_calls_after=0)
+    assembler.feed(_fragment(0, "a", "Read", '{"path": "x.py"}'))
+    assembler.feed(_fragment(1, "b", "List", "{}"))
+
+    assert assembler.feed(_fragment(0, None, None, "}")) == []
+    assert assembler.feed(_fragment(0, None, None, "")) == []
+    assert [stop.tool_call_id for stop in assembler.close()] == ["b"]
+
+
+def test_what_the_model_wrote_is_kept_for_an_estimate() -> None:
+    assembler = StreamAssembler()
+    assembler.feed({"choices": [{"delta": {"reasoning_content": "think ", "content": "say "}}]})
+    assembler.feed(_fragment(0, "a", "Read", '{"p": 1}'))
+    assert assembler.generated_text() == 'think say Read{"p": 1}'
+
+
 def test_a_call_that_never_got_a_name_still_opens_and_closes() -> None:
     assembler = StreamAssembler()
     deltas = assembler.feed({"choices": [{"delta": {"tool_calls": [{"function": {"arguments": '{"x": 1}'}}]}}]})
@@ -318,3 +483,40 @@ def test_unknown_finish_reasons_read_as_a_stop() -> None:
     assert map_finish("function_call") == "tool_use"
     assert map_finish("eos_token") == "stop"
     assert map_finish(None) == "stop"
+
+
+def test_the_reading_hint_is_not_part_of_the_request() -> None:
+    from pydantic import ValidationError
+
+    from protocore.contracts.observability import request_digest
+    from protocore.runtime.request_budget import request_digests
+
+    plain = user_request()
+    hinted = plain.model_copy(update={"close_finished_tool_calls_after": 4})
+
+    assert request_digest(hinted) == request_digest(plain)
+    assert request_digests(hinted) == request_digests(plain)
+    with pytest.raises(ValidationError):
+        user_request(close_finished_tool_calls_after=-1)
+
+
+async def test_the_count_to_close_calls_after_closes_them_and_never_reaches_the_wire() -> None:
+    body = chunk_stream(
+        *(
+            {"choices": [{"delta": {"tool_calls": [{"index": i, "id": f"c{i}", "function": {"name": "A", "arguments": "{}"}}]}}]}
+            for i in range(3)
+        ),
+        {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+    )
+    server = FakeServer(sse_response(body))
+    deltas = await collect(
+        provider(server).stream_with_tools(user_request(close_finished_tool_calls_after=1))
+    )
+
+    assert [(delta.kind, delta.tool_call_id) for delta in deltas if delta.tool_call_id][:4] == [
+        (K.tool_use_start, "c0"),
+        (K.tool_use_input, "c0"),
+        (K.tool_use_stop, "c0"),
+        (K.tool_use_start, "c1"),
+    ]
+    assert "close_finished" not in json.dumps(server.bodies())

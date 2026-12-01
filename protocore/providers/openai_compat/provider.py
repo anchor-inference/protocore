@@ -39,8 +39,10 @@ from protocore.contracts.llm import (
     ProviderDeltaKind,
     ProviderFailure,
     ProviderFailureReason,
+    StreamCutNotice,
     VisionSupport,
     classify_transport_exception,
+    stream_cut_notice,
 )
 from protocore.contracts.runtime_constants import LoopConstants
 from protocore.contracts.types import Message, MessageRole, StopReason, TextBlock
@@ -87,7 +89,15 @@ CallPurpose = Literal["stream", "text", "structured"]
 
 @dataclass(frozen=True, slots=True)
 class UsageObservation:
-    """One call's usage, as the server reported it and as the core reads it."""
+    """One call's usage, as the server reported it and as the core reads it.
+
+    ``normalized`` holds numbers only. A stream the loop cut while the model
+    was still writing is observed too, with ``raw`` empty, ``normalized`` the
+    adapter's estimate and ``estimated`` set. The estimate counts the
+    reasoning the model streamed in ``output_tokens`` and leaves
+    ``reasoning_tokens`` at 0, so the output total is right and only its split
+    is unknown.
+    """
 
     endpoint: str
     model: str
@@ -96,6 +106,7 @@ class UsageObservation:
     normalized: Mapping[str, Any]
     duration_seconds: float
     observability: LLMObservabilityContext | None
+    estimated: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -227,7 +238,31 @@ class OpenAICompatibleProvider(ILLMProvider):
             repair_partial_arguments=caps.repair_partial_arguments,
             keep_reasoning_details=caps.replay_reasoning_details,
             text_tool_calls=caps.text_tool_calls,
+            close_finished_calls_after=request.close_finished_tool_calls_after,
         )
+        try:
+            async with aclosing(self._read_stream(request, body, ended, reservation, assembler, started)) as inner:
+                async for delta in inner:
+                    yield delta
+        except GeneratorExit:
+            # The loop cut the stream: the output written so far was
+            # generated, and is billed, whether or not the server got as far
+            # as reporting it. Any other close (a cancel, a retry after a
+            # stall) leaves the reservation to the release, as it always has.
+            notice = stream_cut_notice()
+            if notice is not None:
+                await self._settle_cut(request, body, ended, reservation, assembler, started, notice)
+            raise
+
+    async def _read_stream(
+        self,
+        request: LLMRequest,
+        body: dict[str, Any],
+        ended: _SpendState,
+        reservation: str | None,
+        assembler: StreamAssembler,
+        started: float,
+    ) -> AsyncGenerator[ProviderDelta, None]:
         try:
             silent = 0
             while True:
@@ -300,6 +335,7 @@ class OpenAICompatibleProvider(ILLMProvider):
         for delta in assembler.close():
             yield delta
         normalized = self._priced(request, normalize_usage(assembler.usage or {}))
+        ended.reported = True
         await self._observe_usage(request, "stream", assembler.usage or {}, normalized, started)
         # Settled before the usage is yielded: the loop may stop reading at
         # ``finish``, and a settlement placed after the last yield would then
@@ -710,6 +746,8 @@ class OpenAICompatibleProvider(ILLMProvider):
         ended: _SpendState,
         raw: Mapping[str, Any],
         normalized: Mapping[str, Any],
+        *,
+        estimated: bool = False,
     ) -> None:
         if reservation is None or self._admission is None:
             return
@@ -718,7 +756,8 @@ class OpenAICompatibleProvider(ILLMProvider):
             usage=dict(normalized),
             raw=dict(raw),
             cost_usd=normalized.get("cost_usd"),
-            complete=_reported_counts(normalized),
+            complete=not estimated and _reported_counts(normalized),
+            estimated=estimated,
         )
         try:
             await self._admission.settle(reservation, settlement)
@@ -726,6 +765,57 @@ class OpenAICompatibleProvider(ILLMProvider):
             # The answer arrived and was paid for; a ledger that failed to book
             # it must not take the answer away from the run.
             _logger.exception("%s: the spend admission failed to settle %s", self.endpoint.name, reservation)
+
+    async def _settle_cut(
+        self,
+        request: LLMRequest,
+        body: dict[str, Any],
+        ended: _SpendState,
+        reservation: str | None,
+        assembler: StreamAssembler,
+        started: float,
+        notice: StreamCutNotice,
+    ) -> None:
+        """Account for a stream the loop cut once the model had written something.
+
+        The usage the server already reported is observed and settled as it
+        stands. A stream cut while the model was still writing has none, so it
+        is settled with the adapter's estimate: the prompt as
+        :meth:`estimate_spend` sizes it and the output written so far, observed
+        and settled as ``estimated`` and incomplete. A stream cut before any
+        output is left to the release: nothing is known about it. What was
+        settled is recorded on ``notice``, so the loop charges the run the
+        same numbers.
+        """
+        if ended.reported:
+            return
+        raw: dict[str, Any] = dict(assembler.usage or {})
+        estimated = not raw
+        if raw:
+            normalized = self._priced(request, normalize_usage(raw))
+        else:
+            written = assembler.generated_text()
+            if not written:
+                return
+            estimate = await self.estimate_spend(request, body, "stream")
+            output_tokens = max(1, _estimate(written))
+            normalized = self._priced(
+                request,
+                {
+                    "input_tokens": estimate.prompt_tokens,
+                    "output_tokens": output_tokens,
+                    "cache_read_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                    "cache_creation_input_tokens": 0,
+                    "reasoning_tokens": 0,
+                    "total_tokens": estimate.prompt_tokens + output_tokens,
+                },
+            )
+        ended.reported = True
+        notice.usage = dict(normalized)
+        notice.estimated = estimated
+        await self._observe_usage(request, "stream", raw, normalized, started, estimated=estimated)
+        await self._settle(reservation, ended, raw, normalized, estimated=estimated)
 
     async def _release_unsettled(self, reservation: str | None, ended: _SpendState) -> None:
         if reservation is None or self._admission is None or ended.settled:
@@ -749,6 +839,8 @@ class OpenAICompatibleProvider(ILLMProvider):
         raw: Mapping[str, Any],
         normalized: Mapping[str, Any],
         started: float,
+        *,
+        estimated: bool = False,
     ) -> None:
         if self._on_usage is None:
             return
@@ -760,6 +852,7 @@ class OpenAICompatibleProvider(ILLMProvider):
             normalized=dict(normalized),
             duration_seconds=time.monotonic() - started,
             observability=request.observability,
+            estimated=estimated,
         )
         try:
             await self._on_usage(observation)
@@ -774,6 +867,9 @@ class _SpendState:
 
     settled: bool = False
     outcome: SpendEnd = SpendEnd.interrupted
+    #: The call's usage went to the observer (and the settlement), as reported
+    #: or, for a stream the loop cut before the server reported it, as estimated.
+    reported: bool = False
 
 
 def _reported_counts(normalized: Mapping[str, Any]) -> bool:

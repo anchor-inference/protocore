@@ -18,7 +18,7 @@ parts that are not about any one vendor:
 | `protocore.providers.openai_compat` | `OpenAICompatibleProvider`, an `ILLMProvider` for any server that speaks the OpenAI chat-completions API | the `openai` extra |
 
 ```bash
-pip install "protocore[openai]==2.0.0b7"   # adds httpx
+pip install "protocore[openai]==2.0.0b8"   # adds httpx
 ```
 
 Nothing in the core imports the adapter, so a host that brings its own loses
@@ -174,7 +174,13 @@ text and thinking as they arrive, tool calls as they assemble, then a
   numbers every call `0` is told apart by id, and arguments that arrive before
   the name are released with it. Arguments that do not parse were cut short:
   the stop carries the repaired prefix, `args_partial_truncated=True`, and
-  `truncated_by_output_cap=True` when `finish_reason` was `length`.
+  `truncated_by_output_cap=True` when `finish_reason` was `length`. Every stop
+  comes with the end of the stream, unless the request sets
+  `close_finished_tool_calls_after` (the loop sets it while it may cut the
+  message, see [`tools.md`](tools.md)): once the message has begun more calls
+  than that, a call is stopped as soon as the next one begins, when it and
+  every call before it are whole JSON objects, so the stops keep the order
+  the calls began in.
 - **Errors after the 200.** A chunk that is an `error` object is a refusal like
   any other, read through the same classifier.
 - **Usage** is normalised: `input_tokens` is the whole prompt (cached part
@@ -310,7 +316,16 @@ provider = OpenAICompatibleProvider(spec, admission=DailyCap(), pricing=prices.g
   `False` when the server reported no token counts: the call may still have
   been billed, so a host usually keeps the reservation as spent. It runs
   before the `usage` delta is yielded, because the loop may stop reading at
-  `finish`.
+  `finish`. A stream the loop closes as a stream cut (`stream_cut_notice()`
+  returns its `StreamCutNotice` while it does) is settled too: with the usage
+  the server reported, or before it reported any with the adapter's estimate
+  of the prompt and of the output written, `complete=False` and
+  `estimated=True` (the usage observer gets `estimated=True` as well; the usage
+  values stay numbers). What was settled is recorded on the notice. The loop
+  adopts usage the server reported, so the run and the provider's ledger hold
+  the same numbers; an estimate it does not adopt: the run is charged the
+  loop's own estimate of the message, and the provider's ledger keeps the
+  provider's, which may differ.
 - `release(id, outcome=..., detail=...)` says the call ended without usage:
   `SpendEnd.refused` when the server answered with a 4xx or 5xx (usually not
   billed), `SpendEnd.interrupted` when it was sent and never finished — a

@@ -1,6 +1,7 @@
 """Prices, and the spend admission a host hangs a budget on."""
 from __future__ import annotations
 
+import asyncio
 import math
 from typing import Any
 
@@ -8,7 +9,15 @@ import httpx
 import pytest
 
 from protocore.conformance import assert_adapter_failure
-from protocore.contracts.llm import LLMError, LLMProviderError, ProviderDeltaKind, ProviderFailureReason
+from protocore.contracts.llm import (
+    LLMError,
+    LLMProviderError,
+    ProviderDeltaKind,
+    ProviderFailureReason,
+    StreamCutNotice,
+    closing_as_stream_cut,
+    stream_cut_notice,
+)
 from protocore.providers.openai_compat import OpenAICompatibleProvider, normalize_usage
 from protocore.providers.spend import (
     ISpendAdmission,
@@ -228,6 +237,125 @@ async def test_an_abandoned_stream_releases_its_reservation_as_interrupted() -> 
     await stream.aclose()
 
     assert [(r, outcome) for r, outcome, _ in admission.released] == [("r-1", SpendEnd.interrupted)]
+    # A close that is not a stream cut (a cancel, a retry) is released as it
+    # always was, even with output written.
+    assert admission.settled == []
+
+
+async def test_a_stream_closed_after_its_usage_but_not_as_a_cut_is_released() -> None:
+    admission = RecordingAdmission()
+    stream = _provider(FakeServer(sse_response(_cut_short_call())), admission).stream_with_tools(user_request())
+
+    async for delta in stream:
+        if delta.kind is K.tool_use_stop:
+            break
+    await stream.aclose()
+
+    assert [outcome for _, outcome, _ in admission.released] == [SpendEnd.interrupted]
+    assert admission.settled == []
+
+
+async def test_only_the_closing_task_sees_the_stream_cut_notice() -> None:
+    notice = StreamCutNotice()
+    seen: dict[str, Any] = {}
+
+    async def spawned() -> None:
+        seen["spawned"] = stream_cut_notice()
+
+    assert stream_cut_notice() is None
+    with closing_as_stream_cut(notice):
+        seen["closer"] = stream_cut_notice()
+        # A task started while the notice is set inherits the context, and is
+        # still not the one closing the stream.
+        await asyncio.create_task(spawned())
+    assert seen == {"closer": notice, "spawned": None}
+    assert stream_cut_notice() is None
+
+
+async def test_a_stream_cut_before_any_output_releases_its_reservation_as_interrupted() -> None:
+    admission = RecordingAdmission()
+    body = chunk_stream(
+        {"choices": [{"delta": {"role": "assistant"}}]},
+        *({"choices": [{"delta": {"content": "x"}}]} for _ in range(5)),
+        done=False,
+    )
+    stream = _provider(FakeServer(sse_response(body)), admission).stream_with_tools(user_request())
+
+    first = await anext(stream)
+    assert first.kind is K.progress
+    notice = StreamCutNotice()
+    with closing_as_stream_cut(notice):
+        await stream.aclose()
+
+    assert [(r, outcome) for r, outcome, _ in admission.released] == [("r-1", SpendEnd.interrupted)]
+    assert admission.settled == []
+    assert notice.usage is None
+
+
+async def test_a_stream_cut_mid_output_is_settled_with_an_estimate() -> None:
+    admission = RecordingAdmission()
+    body = chunk_stream(*({"choices": [{"delta": {"content": "x" * 40}}]} for _ in range(5)), done=False)
+    observed: list[Any] = []
+
+    async def on_usage(observation: Any) -> None:
+        observed.append(observation)
+
+    adapter = OpenAICompatibleProvider(
+        endpoint(), client=FakeServer(sse_response(body)).client(), admission=admission, on_usage=on_usage
+    )
+    stream = adapter.stream_with_tools(user_request())
+
+    assert (await anext(stream)).kind is K.text
+    assert (await anext(stream)).kind is K.text
+    notice = StreamCutNotice()
+    with closing_as_stream_cut(notice):
+        await stream.aclose()
+
+    assert admission.released == []
+    ((reservation, settlement),) = admission.settled
+    assert reservation == "r-1"
+    assert settlement.complete is False
+    assert settlement.estimated is True
+    assert settlement.raw == {}
+    assert settlement.usage["output_tokens"] > 0
+    assert settlement.usage["input_tokens"] > 0
+    # The usage stays numbers only: the mark is beside it, not in it.
+    assert all(isinstance(value, int | float) and not isinstance(value, bool) for value in settlement.usage.values())
+    (observation,) = observed
+    assert observation.estimated is True
+    assert observation.normalized == settlement.usage
+    assert notice.estimated is True
+    assert notice.usage == dict(settlement.usage)
+
+
+def _cut_short_call() -> bytes:
+    return chunk_stream(
+        {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "a", "function": {"name": "A", "arguments": '{"k": 1'}}]}}]},
+        {"choices": [{"delta": {}, "finish_reason": "length"}]},
+        {"choices": [], "usage": {"prompt_tokens": 12, "completion_tokens": 30, "total_tokens": 42}},
+    )
+
+
+async def test_a_stream_cut_after_its_usage_settles_what_the_server_reported() -> None:
+    admission = RecordingAdmission()
+    stream = _provider(FakeServer(sse_response(_cut_short_call())), admission).stream_with_tools(user_request())
+
+    async for delta in stream:
+        if delta.kind is K.tool_use_stop:
+            break
+    notice = StreamCutNotice()
+    with closing_as_stream_cut(notice):
+        await stream.aclose()
+
+    ((_, settlement),) = admission.settled
+    assert settlement.complete is True
+    assert settlement.estimated is False
+    assert settlement.usage["output_tokens"] == 30
+    assert admission.released == []
+    # The loop charges the run the numbers the ledger was settled with.
+    assert notice.estimated is False
+    assert notice.usage is not None
+    assert (notice.usage["input_tokens"], notice.usage["output_tokens"]) == (12, 30)
 
 
 async def test_a_transport_failure_releases_its_reservation_as_interrupted() -> None:

@@ -634,6 +634,28 @@ class LoopConstants(BaseModel):
             "default. Per-tenant overridable."
         ),
     )
+    stream_tool_call_cut_enabled: bool = Field(
+        default=True,
+        description=(
+            "Stop reading a model message's stream once it has completed more "
+            "tool calls than the admission would run in it: more than "
+            "``max_tool_calls_per_turn`` leaves room for, or than the run's "
+            "tool-call budget has left. The provider request is closed, so "
+            "the model stops generating calls that would only be refused (a "
+            "message of over a hundred calls took a minute and the whole "
+            "output cap to write). The calls kept are every call the "
+            "admission would have run and the first one past them, which is "
+            "answered with the usual refusal; nothing the admission would run "
+            "is dropped or reordered, the message goes on as one that made "
+            "tool calls, and the next message has a limit of its own. A "
+            "message within the limits streams exactly as with this off; one "
+            "that inherits another's count (the re-ask of a call the output "
+            "cap cut, or the resume of the same message), or that comes while "
+            "a wind-down is in force, is read to its end. False reads every "
+            "stream to its end; the admission still refuses the calls past "
+            "the limit."
+        ),
+    )
     tool_retrieval_name_weight: float = Field(
         default=1.0,
         ge=0.0,

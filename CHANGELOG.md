@@ -6,6 +6,56 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+## [2.0.0b8] - 2026-12-01
+
+### Fixed
+
+- **A runaway batch of tool calls is not read to its end.** A model can write
+  over a hundred calls into one message until the output cap stops it, and the
+  admission then refuses every call past the per-message limit or the run's
+  tool-call budget: a minute of generation and the whole output budget for
+  nothing that could run. With `stream_tool_call_cut_enabled` (default true)
+  the run stops reading once the calls the admission runs and the first one
+  past them are complete, and closes the provider request. The kept calls are
+  answered as before, so the first refused one tells the model why; nothing
+  the admission would run is dropped or reordered. A message within the limits
+  streams exactly as with the setting off. One that comes while a wind-down is
+  in force, and one that inherits another's count (the re-ask of a call the
+  output cap cut, a resume), are read to their end. A cut message is closed,
+  and the next message has a limit of its own, as after any message that ended
+  normally. It keeps the provider's finish reason when one arrived (`tool_use`
+  when the model was stopped mid-write) and its `response_received` and
+  `turn_end` payloads, and its `message_stop`, carry `stream_cut: true` (its
+  `tokens_used` may be an estimate). The cut is logged and announced
+  as a new `tool_call_stream_cut` event with `kept`, `room`,
+  `max_tool_calls_per_turn`, `budget_left` and `refused`.
+- **The OpenAI-compatible adapter can close tool calls before the stream
+  ends.** `LLMRequest` has a new optional `close_finished_tool_calls_after`,
+  a hint on how the stream will be read that no request digest or manifest
+  includes; the run sets it to the room while it watches a message. With it,
+  the adapter sends a call's `tool_use_stop` as soon as the next call begins,
+  once the message has begun more calls than that and when that call and every
+  call before it are whole JSON objects; the stops always leave in the order
+  the calls began.
+  Without it every stop comes with the end of the stream, as before.
+- **A cut message keeps its usage.** The usage the run read is kept; else the
+  usage the server reported, when the adapter settled the call with it; else
+  the run charges its estimate of the prompt and of the output streamed. Either
+  goes to the engine's usage and the run's token ledger. A stream the run
+  closes as a cut (`stream_cut_notice()` returns a `StreamCutNotice` while it
+  does) is settled by the OpenAI-compatible adapter with the reported usage or,
+  before the server reported any, its estimate, recorded on the notice; the run
+  adopts the usage the server reported, and keeps its own estimate where the
+  adapter had only its own; such a
+  settlement and usage observation carry `estimated: true` beside the usage,
+  whose values stay numbers, and the estimate counts reasoning in
+  `output_tokens`. A stream closed for any other reason is released as before.
+- For an adapter that sends every call's start first and the stops with the
+  finish, the frames of the calls past the room are held back, so a reader
+  never sees a tool block that starts and is then dropped.
+- The adapter between the provider and the loop closes the streams behind it,
+  the provider's own included, when it is closed itself.
+
 ## [2.0.0b7] - 2026-12-01
 
 ### Fixed

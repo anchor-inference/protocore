@@ -5,10 +5,13 @@ adapter decides provider routing and wire-format details.
 """
 from __future__ import annotations
 
+import asyncio
 import errno
 import socket
-from collections.abc import AsyncIterator, Sequence
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Final, Literal, Protocol, runtime_checkable
 
@@ -420,6 +423,18 @@ class LLMRequest(BaseModel):
     #: ``False`` must reach the wire as thinking off, not as "provider default".
     extra: dict[str, Any] = Field(default_factory=dict)
     observability: LLMObservabilityContext | None = None
+    #: How the loop will read the stream, not what is asked: set when it will
+    #: stop reading the message once it has seen more whole tool calls than
+    #: this. Once the message has begun more calls than that, an adapter that
+    #: assembles calls from a stream may send a call's ``tool_use_stop`` as
+    #: soon as the next call begins, instead of with the finish, when that
+    #: call and every call before it are whole; the stops still leave in the
+    #: order the calls began. ``None``, or fewer calls than that, changes
+    #: nothing: the message streams exactly as it would without it. Like
+    #: ``observability`` it is not part of the request's content, so no digest
+    #: or manifest of the request reads it, and an adapter without the
+    #: behaviour ignores it.
+    close_finished_tool_calls_after: int | None = Field(default=None, ge=0)
 
 
 class LLMResponseUsage(BaseModel):
@@ -940,6 +955,76 @@ def _lift_verdict(exc: BaseException, verdict: object) -> ProviderFailure | None
     )
 
 
+@dataclass(slots=True)
+class StreamCutNotice:
+    """What a provider is told when the loop closes its stream as a stream cut.
+
+    The loop stops reading a message once its tool calls are past what the
+    admission runs, and closes the stream while the model may still be
+    writing. While the loop's own task closes it, :func:`stream_cut_notice`
+    returns the notice; at any other close (a cancel, a retry after a stall,
+    the finaliser of an abandoned generator, a task another task started) it
+    returns ``None``. A provider that accounts for the cut call on that close
+    records here the usage it accounted for: ``usage`` holds the normalised
+    token counts (``input_tokens``, ``output_tokens``, ``cache_read_tokens``,
+    ``cache_creation_input_tokens``), and ``estimated`` is ``True`` when the
+    server had not reported them and they are the provider's estimate.
+
+    The loop adopts usage the server reported, so the run and the provider's
+    ledger hold the same numbers. An estimate it does not adopt: the loop
+    charges the run its own estimate of the cut message, and the provider's
+    ledger keeps the provider's, which may differ. A provider that records
+    nothing leaves the loop to its own estimate.
+    """
+
+    usage: dict[str, Any] | None = None
+    estimated: bool = False
+    _closer: Any = field(default=None, init=False, repr=False, compare=False)
+
+
+_STREAM_CUT: ContextVar[StreamCutNotice | None] = ContextVar("protocore_stream_cut", default=None)
+#: A notice whose block has ended: no task is its closer any more.
+_CLOSED: Any = object()
+
+
+def _running_task() -> Any:
+    try:
+        return asyncio.current_task()
+    except RuntimeError:
+        return None
+
+
+def stream_cut_notice() -> StreamCutNotice | None:
+    """The notice of the stream cut being closed now, or ``None`` for any other close.
+
+    Only the task that is closing the stream gets it: a task started while the
+    notice is set (a finaliser, a task a host callback spawns) inherits the
+    context but is not the closer, and sees ``None``.
+    """
+    notice = _STREAM_CUT.get()
+    if notice is None or notice._closer is not _running_task():
+        return None
+    return notice
+
+
+@contextmanager
+def closing_as_stream_cut(notice: StreamCutNotice) -> Iterator[StreamCutNotice]:
+    """Make ``notice`` the one :func:`stream_cut_notice` returns while the block runs.
+
+    The block closes the stream: a generator's ``finally`` and ``except
+    GeneratorExit`` run in the context of the task that closes it, which is
+    the task that runs the block. The notice is bound to that task and the
+    variable is reset on leaving the block.
+    """
+    notice._closer = _running_task()
+    token = _STREAM_CUT.set(notice)
+    try:
+        yield notice
+    finally:
+        _STREAM_CUT.reset(token)
+        notice._closer = _CLOSED
+
+
 __all__ = [
     "PERMANENT_FAILURE_REASONS",
     "PROVIDER_ADVANCE_REASONS",
@@ -965,8 +1050,11 @@ __all__ = [
     "ProviderDeltaKind",
     "ProviderFailure",
     "ProviderFailureReason",
+    "StreamCutNotice",
     "VisionSupport",
     "classify_transport_exception",
+    "closing_as_stream_cut",
     "provider_failure_of",
+    "stream_cut_notice",
     "vision_support_of",
 ]
