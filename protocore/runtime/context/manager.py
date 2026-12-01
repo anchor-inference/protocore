@@ -386,6 +386,7 @@ class ContextManager:
         *,
         keep_recent_turns: int | None = None,
         compact_seeded_history: bool = False,
+        seeds_first_keep_turns: int | None = None,
         tenant_id: str = "",
         ledger: Ledger | None = None,
     ) -> Tier3Result | None:
@@ -414,6 +415,7 @@ class ContextManager:
                 prompts=self._prompts,
                 keep_recent_turns=keep_recent_turns,
                 compact_seeded_history=compact_seeded_history,
+                seeds_first_keep_turns=seeds_first_keep_turns,
                 blob_store=self._blob_store,
                 tenant_id=tenant_id,
                 ledger=ledger,
@@ -424,6 +426,17 @@ class ContextManager:
             return Tier3Result(
                 spans_folded=0, messages_folded=0, tokens_freed=0, spans_attempted=1
             )
+
+    def _seeds_first_keep_turns(self, *, reactive: bool) -> int | None:
+        """How many newest seeded turns a pass leaves whole, or ``None`` when it takes none first.
+
+        Only a routine pass works through seeded turns first, and only while
+        ``compaction_seeded_turns_first_enabled`` is on; reactive recovery
+        already compacts any seeded span.
+        """
+        if reactive or not self._rc.compaction_seeded_turns_first_enabled:
+            return None
+        return self._rc.compaction_seed_min_keep_turns
 
     def _settle_pass(
         self,
@@ -499,7 +512,9 @@ class ContextManager:
         row and a snapshot, and tell the client it is compacting — once an
         iteration, for as long as the estimate stays over the gate. The answer
         mirrors the tiers' own eligibility under the proactive profile (routine
-        keep window, seeded history untouched), the floor included, so a
+        keep window, seeded history open to the pass unless the newest
+        ``compaction_seed_min_keep_turns`` turns or the setting say otherwise),
+        the floor included, so a
         ``False`` here is exactly a history at its floor. ``force`` selects
         :meth:`force_compaction`'s rules, under which units the failure census
         has written off are still eligible; ``llm_tiers=False`` leaves the
@@ -514,7 +529,13 @@ class ContextManager:
             mask_by_age=True,
         ):
             return True
-        if floor_has_work(history, self._rc, protect_tail_from_index=protect_tail_from_index):
+        seeds_first = self._seeds_first_keep_turns(reactive=False)
+        if floor_has_work(
+            history,
+            self._rc,
+            protect_tail_from_index=protect_tail_from_index,
+            seeds_first_keep_turns=seeds_first,
+        ):
             return True
         if self._compaction_llm is None or not llm_tiers:
             return False
@@ -523,11 +544,15 @@ class ContextManager:
             compaction_state,
             self._rc,
             protect_tail_from_index=protect_tail_from_index,
+            seeds_first_keep_turns=seeds_first,
             retry_failed_units=force,
         ):
             return True
         return tier3_has_work(
-            history, self._rc, protect_tail_from_index=protect_tail_from_index
+            history,
+            self._rc,
+            protect_tail_from_index=protect_tail_from_index,
+            seeds_first_keep_turns=seeds_first,
         )
 
     async def _run_pass(
@@ -572,6 +597,7 @@ class ContextManager:
         tokens_before = self._token_estimator.estimate_history(history, rc)
         keep = rc.compaction_force_keep_recent_turns if reactive else None
         compact_seeded_history = reactive
+        seeds_first_keep_turns = self._seeds_first_keep_turns(reactive=reactive)
         # A pass is opened because the prompt is too large: the gate saw it
         # over the trigger, or the provider refused it. Aiming below the
         # current size by the same ratio as below the trigger means an opened
@@ -580,7 +606,7 @@ class ContextManager:
         #
         # The ratio applies to the part of the prompt the pass can change. The
         # overhead and the protected history (the task, the ledger, reference
-        # blocks, the kept tail, and seeded turns outside reactive recovery)
+        # blocks, the kept tail, and the seeded turns a pass may not take)
         # stay whatever the pass does. Applied to the whole prompt, a target
         # below that fixed part is unreachable, and every tier and the floor
         # then run to exhaustion: the run's own work is drained to the task and
@@ -591,6 +617,7 @@ class ContextManager:
             keep_recent_turns=keep,
             protect_tail_from_index=protect_tail_from_index,
             compact_seeded_history=compact_seeded_history,
+            seeds_first_keep_turns=seeds_first_keep_turns,
         )
         # The seed's unmasked newest turn is protected seeded history, but it
         # gives its full-minus-masked size back first (remask_seeded_turns):
@@ -689,6 +716,7 @@ class ContextManager:
                     prompts=self._prompts,
                     keep_recent_turns=keep,
                     compact_seeded_history=compact_seeded_history,
+                    seeds_first_keep_turns=seeds_first_keep_turns,
                     # A forced pass runs when the alternative is the run
                     # ending, so it tries every unit — including the ones the
                     # routine gate has written off.
@@ -713,6 +741,7 @@ class ContextManager:
                 record_request,
                 keep_recent_turns=keep,
                 compact_seeded_history=compact_seeded_history,
+                seeds_first_keep_turns=seeds_first_keep_turns,
                 tenant_id=tenant_id,
                 ledger=ledger,
             )
@@ -737,6 +766,7 @@ class ContextManager:
                     keep_recent_turns=keep,
                     protect_tail_from_index=protect_tail_from_index,
                     compact_seeded_history=compact_seeded_history,
+                    seeds_first_keep_turns=seeds_first_keep_turns,
                     ledger=ledger,
                     roles=self._tool_roles,
                     blob_store=self._blob_store,

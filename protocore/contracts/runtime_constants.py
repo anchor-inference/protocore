@@ -757,6 +757,51 @@ class LoopConstants(BaseModel):
             "the trailing message is the request being recovered."
         ),
     )
+    compaction_seeded_turns_first_enabled: bool = Field(
+        default=True,
+        description=(
+            "When true (default), a routine compaction pass (not the recovery "
+            "after a provider rejection) takes the turns the session seed "
+            "carried in from earlier runs before it touches anything this run "
+            "produced: Tier-2 summarising, the fold and the floor each work "
+            "through seeded spans first, oldest first, and reach the run's own "
+            "spans only when no seeded span is left to take. A seeded span is "
+            "never joined with this run's messages, and its replacement keeps "
+            "the seed tag, so it is still left out when the run is persisted. "
+            "The task, the ledger, reference blocks, the kept tail and the "
+            "batch of results the model has not read yet stay protected "
+            "either way. A seeded operator question is the operator's wording "
+            "like any other: summarising leaves it whole, and whatever takes it "
+            "first — the fold, the floor, or the recovery after a provider "
+            "rejection, whatever this setting says — copies it into the "
+            "ledger verbatim, in the ledger's earlier-runs section (see "
+            "compaction_ledger_seeded_quote_share), before it condenses or "
+            "removes it. Without it a routine pass never touches seeded turns "
+            "past masking, so a seed that fills most of the window leaves the "
+            "run's own tool results to be summarised or removed while the "
+            "earlier turns stay whole. Set false to keep every seeded turn "
+            "out of the routine tiers (kill-switch). It decides only that "
+            "order: how the ledger treats what an earlier run said (a section "
+            "of its own, a lower rank, a seed tag on a ledger read only from "
+            "seeded messages) follows from the seed tag on a message and "
+            "applies whatever this is set to."
+        ),
+    )
+    compaction_seed_min_keep_turns: int = Field(
+        default=1,
+        ge=0,
+        description=(
+            "How many of the newest seeded turns a routine pass leaves whole "
+            "when compaction_seeded_turns_first_enabled is on. A turn is a "
+            "seeded operator message with the answer and tool exchanges that "
+            "follow it. The default keeps the previous question and its "
+            "answer, which is what a follow-up most often refers to. 0 lets "
+            "the pass take every seeded turn; masking and the seed's own "
+            "re-masking of its newest turn are not limited by this. Has no "
+            "effect on the recovery after a provider rejection, which may "
+            "compact any seeded turn."
+        ),
+    )
     compaction_tracked_tool_names: tuple[str, ...] = Field(
         default=("Write", "Edit", "Read", "Glob", "Grep"),
         description=(
@@ -983,6 +1028,27 @@ class LoopConstants(BaseModel):
         default=6_000,
         gt=0,
         description="Ceiling on the compaction ledger's budget, in tokens.",
+    )
+    compaction_ledger_seeded_quote_share: float = Field(
+        default=0.25,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "The most of the compaction ledger's budget that the operator's "
+            "words from earlier runs of the session (messages the session seed "
+            "carried in) may take, as a fraction of it. They are quoted "
+            "verbatim in a section of their own, listed ahead of this run's "
+            "words, and get only the room that this run's own quotes, "
+            "identifiers, files, open tasks and failures leave unused, up to "
+            "this share; the ones that do not fit are named in one omission "
+            "line with where their text is kept, and that line and the "
+            "section's heading are set aside before this run's values take "
+            "their room, so they are never missing from a full ledger. This "
+            "run's own values come first for everything else, so a long seeded "
+            "session cannot push them out of the ledger. A share too small for "
+            "the heading and the line, or 0, leaves earlier runs' questions out "
+            "of the ledger (they stay in the transcript and the seed's summary)."
+        ),
     )
     compaction_placeholder_preview_chars: int = Field(
         default=240,

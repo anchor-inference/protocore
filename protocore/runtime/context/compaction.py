@@ -82,7 +82,14 @@ from protocore.runtime.context.carrier import (
     request_max_tokens,
     summary_output_budget,
 )
-from protocore.runtime.context.ledger import Ledger, distinct_lines, is_ledger, ledger_message
+from protocore.runtime.context.ledger import (
+    LEDGER_METADATA_KEY,
+    Ledger,
+    distinct_lines,
+    is_ledger,
+    is_seeded_message,
+    ledger_message,
+)
 from protocore.runtime.result_eviction import tool_names_by_call_id
 from protocore.runtime.token_counting import estimate_tokens
 from protocore.runtime.tool_image_retention import evicted_image_tokens
@@ -1152,7 +1159,12 @@ async def run_tier1_truncation(
                 block, tool_name=name, blob_store=blob_store, tenant_id=tenant_id, rc=rc
             )
             if ledger is not None:
-                ledger.absorb_result(block, tool_name=name, source=f"blob {masked.canonical_ref}" if masked.canonical_ref else "")
+                ledger.absorb_result(
+                    block,
+                    tool_name=name,
+                    source=f"blob {masked.canonical_ref}" if masked.canonical_ref else "",
+                    seeded=is_seeded_message(message),
+                )
             if created is not None:
                 refs_created.append(created)
             new_blocks.append(masked)
@@ -1311,14 +1323,16 @@ def _first_user_turn_index(history: list[Message]) -> int | None:
 def _session_history_seed_indices(history: list[Message]) -> frozenset[int]:
     """Return the history indices of executor-seeded prior-run turns.
 
-    Routine Tier-2 summarisation and Tier-3 folding protect these so a lossy
-    summary never silently collapses seeded prior-run content into an UNtagged
-    ``<compacted-turn>`` message — which would (a) defeat the host
+    A lossy summary must never silently collapse seeded prior-run content into
+    an UNtagged ``<compacted-turn>`` message — which would (a) defeat the host
     finalization filter that excludes seed-tagged turns from re-persistence and
-    (b) re-write prior-run conversation under the new ``run_id``. Reactive
-    recovery after a provider rejection (``compact_seeded_history=True``) may
-    replace seed-only units and spans, and then copies the seed tag onto every
-    replacement so the filter still holds.
+    (b) re-write prior-run conversation under the new ``run_id``. So a tier
+    only replaces seed-only units and spans, and copies the seed tag onto every
+    replacement so the filter still holds. Reactive recovery after a provider
+    rejection (``compact_seeded_history=True``) may do that to any seeded turn;
+    a routine pass does it first, to all but the newest
+    ``compaction_seed_min_keep_turns`` (``seeds_first_keep_turns``), and with
+    ``compaction_seeded_turns_first_enabled`` off to none.
 
     Tier-1 still bounds these turns under budget pressure, by TWO mechanisms
     (both preserve the seed tag because ``model_copy`` keeps ``metadata``):
@@ -1334,15 +1348,65 @@ def _session_history_seed_indices(history: list[Message]) -> frozenset[int]:
       exceed the truncation threshold. Without the reference dual-tag these
       large user-text blocks had NO shed path and were permanently immovable.
 
-    Only the lossy Tier-2 collapse is withheld from seed-tagged turns outside
-    reactive recovery; the reference dual-tag does not weaken that (Tier-2
-    still skips them by seed tag).
+    Only the lossy Tier-2 collapse is withheld from the protected seed-tagged
+    turns; the reference dual-tag does not weaken that (Tier-2 still skips
+    them by seed tag).
     """
     return frozenset(
         idx
         for idx, message in enumerate(history)
         if message.metadata.get(SESSION_HISTORY_SEED_METADATA_KEY) is True
     )
+
+
+def _is_seeded_turn_start(message: Message) -> bool:
+    """Whether ``message`` opens a turn carried in from an earlier run: a seeded operator message."""
+    return (
+        message.role is MessageRole.user
+        and message.metadata.get(SESSION_HISTORY_SEED_METADATA_KEY) is True
+        and message.metadata.get(COMPACTION_REFERENCE_METADATA_KEY) is not True
+        and message.metadata.get(SYNTHETIC_RECOVERY_METADATA_KEY) is not True
+        and not _is_compaction_summary(message)
+        and not is_ledger(message)
+        and not any(isinstance(block, ToolResultBlock) for block in message.content_blocks)
+    )
+
+
+def _seeds_eligible(compact_seeded_history: bool, seeds_first_keep_turns: int | None) -> bool:
+    """Whether a pass may compact seed-only spans at all.
+
+    Reactive recovery (``compact_seeded_history``) may; so may a routine pass
+    that works through seeded turns first (``seeds_first_keep_turns`` set).
+    """
+    return compact_seeded_history or seeds_first_keep_turns is not None
+
+
+def _seed_protected_indices(
+    history: list[Message],
+    *,
+    compact_seeded_history: bool,
+    seeds_first_keep_turns: int | None,
+) -> frozenset[int]:
+    """The seeded positions a pass must leave alone.
+
+    Every seeded message outside reactive recovery, unless the routine pass
+    works through seeded turns first: then only the newest
+    ``seeds_first_keep_turns`` seeded turns (each from its operator message to
+    the end of the seeded run of messages) are kept whole. Reactive recovery
+    protects none.
+    """
+    if compact_seeded_history:
+        return frozenset()
+    seeds = _session_history_seed_indices(history)
+    if seeds_first_keep_turns is None:
+        return seeds
+    if seeds_first_keep_turns <= 0:
+        return frozenset()
+    starts = [idx for idx in sorted(seeds) if _is_seeded_turn_start(history[idx])]
+    if not starts:
+        return frozenset()
+    first_kept = starts[-seeds_first_keep_turns:][0]
+    return frozenset(idx for idx in seeds if idx >= first_kept)
 
 
 def _compaction_reference_indices(history: list[Message]) -> frozenset[int]:
@@ -1595,6 +1659,18 @@ def _is_plain_operator_turn(message: Message) -> bool:
     if marked is not None and marked is not True:
         return False
     return not any(isinstance(block, ToolResultBlock) for block in message.content_blocks)
+
+
+def _is_operator_words(message: Message) -> bool:
+    """Whether the ledger quotes this message as the operator's own words.
+
+    A plain operator turn, or the operator's message that opened a turn carried
+    in from an earlier run of the session. The seeded one is not protected
+    from every tier the way a plain turn is (a recovery pass may summarise it,
+    a routine pass working through seeded turns first may fold or remove it),
+    so whatever takes it first records its wording here.
+    """
+    return _is_plain_operator_turn(message) or _is_seeded_turn_start(message)
 
 
 def _operator_turn_indices(history: list[Message]) -> tuple[int, ...]:
@@ -2005,6 +2081,7 @@ def _plan_tier2(
     keep_recent_turns: int | None,
     protect_tail_from_index: int | None,
     compact_seeded_history: bool,
+    seeds_first_keep_turns: int | None,
     retry_failed_units: bool,
 ) -> _Tier2Plan | None:
     """Decide which units a Tier 2 pass would send, without sending any.
@@ -2055,12 +2132,23 @@ def _plan_tier2(
     # which keeps their wording as quotes.
     protected = protected | frozenset(_operator_turn_indices(history))
 
-    # Routine compaction protects prior-run seeds. Reactive compaction may
-    # summarise seed-only units, but every replacement retains the seed tag so
-    # the host's finalization filter still excludes it from persistence.
-    seed_indices = _session_history_seed_indices(history)
-    if seed_indices and not compact_seeded_history:
-        protected = protected | seed_indices
+    # A routine pass protects prior-run seeds, except that one working through
+    # seeded turns first may take every seeded turn but the newest few; reactive
+    # compaction may summarise any. Either way a seed-only unit's replacement
+    # retains the seed tag so the host's finalization filter still excludes it
+    # from persistence, and a unit mixing seeded and current messages stays.
+    protected = protected | _seed_protected_indices(
+        history,
+        compact_seeded_history=compact_seeded_history,
+        seeds_first_keep_turns=seeds_first_keep_turns,
+    )
+    if seeds_first_keep_turns is not None and not compact_seeded_history:
+        # An earlier turn's question is the operator's wording like any other,
+        # and stays whole here: what condenses it is the fold, which quotes it
+        # in the ledger first. Its answer and tool exchange are still taken.
+        protected = protected | frozenset(
+            idx for idx, message in enumerate(history) if _is_seeded_turn_start(message)
+        )
 
     # Reference blocks are a Tier-1-ONLY shed surface (A2(2) recoverable blob
     # path). Tier-2 must never collapse them — un-blobbed, that loses frozen
@@ -2129,10 +2217,14 @@ def _plan_tier2(
             (unit, anchor_key, unit_messages, before_tokens, seed_only, before_tokens > floor)
         )
 
+    jobs = _group_small_units(history, candidates, rc)
+    if seeds_first_keep_turns is not None and not compact_seeded_history:
+        # Seeded spans before the run's own, each oldest first.
+        jobs = [job for job in jobs if job[4]] + [job for job in jobs if not job[4]]
     return _Tier2Plan(
         synthetic_removed=len(synthetic_nudges),
         synthetic_tokens_freed=synthetic_tokens_freed,
-        jobs=_group_small_units(history, candidates, rc),
+        jobs=jobs,
     )
 
 
@@ -2218,6 +2310,7 @@ def tier2_has_work(
     keep_recent_turns: int | None = None,
     protect_tail_from_index: int | None = None,
     compact_seeded_history: bool = False,
+    seeds_first_keep_turns: int | None = None,
     retry_failed_units: bool = False,
 ) -> bool:
     """Whether :func:`run_tier2_summarisation` would send or drop anything."""
@@ -2230,6 +2323,7 @@ def tier2_has_work(
         keep_recent_turns=keep_recent_turns,
         protect_tail_from_index=protect_tail_from_index,
         compact_seeded_history=compact_seeded_history,
+        seeds_first_keep_turns=seeds_first_keep_turns,
         retry_failed_units=retry_failed_units,
     )
     return plan is not None and (plan.synthetic_removed > 0 or bool(plan.jobs))
@@ -2249,6 +2343,7 @@ async def run_tier2_summarisation(
     prompts: IPromptTemplateProvider | None = None,
     keep_recent_turns: int | None = None,
     compact_seeded_history: bool = False,
+    seeds_first_keep_turns: int | None = None,
     retry_failed_units: bool = False,
     blob_store: IBlobStore | None = None,
     tenant_id: str = "",
@@ -2268,7 +2363,11 @@ async def run_tier2_summarisation(
  ``compact_seeded_history`` is reserved for reactive overflow recovery: it
  makes seed-only units eligible and copies the seed tag to their replacement.
  Mixed seed/current units remain intact because one replacement cannot retain
- both persistence provenances exactly.
+ both persistence provenances exactly. ``seeds_first_keep_turns`` is the
+ routine pass's version of it: seed-only units become eligible too, except the
+ newest ``seeds_first_keep_turns`` seeded turns, and are summarised before any
+ of this run's own units — the run's own spans are sent only once no seeded
+ span is left, never in the same batch as one.
 
  ``retry_failed_units`` is set by the forced passes: they ignore
  ``CompactionState.failed_anchor_keys`` and try every eligible unit, because
@@ -2352,6 +2451,7 @@ async def run_tier2_summarisation(
         keep_recent_turns=keep_recent_turns,
         protect_tail_from_index=protect_tail_from_index,
         compact_seeded_history=compact_seeded_history,
+        seeds_first_keep_turns=seeds_first_keep_turns,
         retry_failed_units=retry_failed_units,
     )
     if plan is None:
@@ -2376,10 +2476,18 @@ async def run_tier2_summarisation(
     # fan-out at the provider.
     attempted = 0
     batch_size = rc.compaction_summariser_parallelism
-    for offset in range(0, len(jobs), batch_size):
+    # In a routine pass that works through seeded spans first, no batch holds
+    # both a seed-only job and one of the run's own: the first batch of own
+    # jobs goes out only after the last seeded batch has settled, so a pass that
+    # freed enough from seeded spans stops before it reaches them.
+    seeds_first = seeds_first_keep_turns is not None and not compact_seeded_history
+    job_groups = [[job for job in jobs if job[4]], [job for job in jobs if not job[4]]] if seeds_first else [jobs]
+    batches = [
+        group[offset : offset + batch_size] for group in job_groups for offset in range(0, len(group), batch_size)
+    ]
+    for batch in batches:
         if free_target_tokens is not None and freed >= free_target_tokens:
             break
-        batch = jobs[offset : offset + batch_size]
         attempted += len(batch)
         outcomes = await asyncio.gather(
             *(
@@ -2434,7 +2542,7 @@ async def run_tier2_summarisation(
                 ledger.absorb(
                     members,
                     roles=roles,
-                    is_operator=_is_plain_operator_turn,
+                    is_operator=_is_operator_words,
                     skip=_is_compaction_artefact,
                     tool_names=tool_names,
                     source=outcome.pointer,
@@ -2479,6 +2587,7 @@ def _foldable_indices(
     rc: LoopConstants,
     *,
     compact_seeded_history: bool = False,
+    seeds_first_keep_turns: int | None = None,
 ) -> frozenset[int]:
     """Positions the fold may consolidate.
 
@@ -2489,24 +2598,37 @@ def _foldable_indices(
     a frozen reference block. The seed exclusion is not cosmetic — a fold that
     absorbed a seeded turn would drop the tag that separates this run's
     messages from the previous run's, which is the one thing distinguishing
-    them. ``compact_seeded_history`` (reactive recovery only) lifts it for
-    plain seeded user turns; :func:`_fold_spans` then never lets a seeded and
-    a current message share one span, and the fold copies the tag onto a
-    seed-only replacement.
+    them. ``compact_seeded_history`` (reactive recovery) lifts it for plain
+    seeded user turns, and ``seeds_first_keep_turns`` (a routine pass that
+    works through seeded turns first) lifts it for all but the newest seeded
+    turns; :func:`_fold_spans` then never lets a seeded and a current message
+    share one span, and the fold copies the tag onto a seed-only replacement.
     """
     first_user = _first_user_turn_index(history) if rc.compaction_protect_first_user_turn else None
     keep = rc.compaction_fold_keep_operator_turns
     operators = _operator_turn_indices(history)
     recent_operators = frozenset(operators[-keep:]) if keep else frozenset()
-    protected = recent_operators | _compaction_reference_indices(history)
-    if not compact_seeded_history:
-        protected = protected | _session_history_seed_indices(history)
+    protected = (
+        recent_operators
+        | _compaction_reference_indices(history)
+        | _seed_protected_indices(
+            history,
+            compact_seeded_history=compact_seeded_history,
+            seeds_first_keep_turns=seeds_first_keep_turns,
+        )
+    )
+    seeds_eligible = _seeds_eligible(compact_seeded_history, seeds_first_keep_turns)
 
     def is_foldable(message: Message) -> bool:
         if _is_compaction_summary(message) or _is_plain_operator_turn(message):
             return True
+        # The ledger is recorded by code and must stay verbatim: a seed-tagged
+        # one (read from seeded messages only, or carried in by the seed) is a
+        # user message like the seeded questions around it, and the fold would
+        # hand it to the summariser and count its tokens as freed.
         return (
-            compact_seeded_history
+            seeds_eligible
+            and not is_ledger(message)
             and message.role is MessageRole.user
             and message.metadata.get(SESSION_HISTORY_SEED_METADATA_KEY) is True
             and message.metadata.get(SYNTHETIC_RECOVERY_METADATA_KEY) is not True
@@ -2530,6 +2652,7 @@ def _fold_spans(
     rc: LoopConstants,
     *,
     compact_seeded_history: bool = False,
+    seeds_first_keep_turns: int | None = None,
 ) -> list[tuple[int, int]]:
     """Contiguous runs ``[start, end)`` of foldable messages, long and heavy enough to be worth a call.
 
@@ -2538,15 +2661,18 @@ def _fold_spans(
     already been folded is not folded again for nothing: one fold summary
     standing alone is neither long enough nor heavy enough to qualify.
 
-    With ``compact_seeded_history`` a run is additionally split where seed
+    When seeds are eligible a run is additionally split where seed
     provenance changes, so every span is either all seeded or all current and
-    its replacement can carry exactly one provenance.
+    its replacement can carry exactly one provenance; a routine pass working
+    through seeded turns first (``seeds_first_keep_turns``) gets the seeded
+    spans before the run's own.
     """
     foldable = _foldable_indices(
         history,
         eligible_upper,
         rc,
         compact_seeded_history=compact_seeded_history,
+        seeds_first_keep_turns=seeds_first_keep_turns,
     )
     spans: list[tuple[int, int]] = []
     start: int | None = None
@@ -2578,6 +2704,13 @@ def _fold_spans(
                     spans.append((start, idx))
             start = None
             span_is_seeded = None
+    if seeds_first_keep_turns is not None and not compact_seeded_history:
+        spans = [
+            span
+            for seeded in (True, False)
+            for span in spans
+            if (history[span[0]].metadata.get(SESSION_HISTORY_SEED_METADATA_KEY) is True) is seeded
+        ]
     return spans
 
 
@@ -2596,8 +2729,11 @@ def _fold_item_text(message: Message) -> str:
         if inner.startswith("[Compacted context:"):
             inner = inner.split("\n", 1)[1] if "\n" in inner else ""
         return f"[earlier summary]\n{inner.strip()}"
-    if message.metadata.get(SESSION_HISTORY_SEED_METADATA_KEY) is True:
+    if message.metadata.get(SESSION_HISTORY_SEED_METADATA_KEY) is True and not _is_seeded_turn_start(message):
         return f"[earlier session turn]\n{text}"
+    if message.metadata.get(SESSION_HISTORY_SEED_METADATA_KEY) is True:
+        # A question from an earlier run is not an instruction of this one.
+        return f"[operator said, earlier run]\n{text}"
     return f"[operator said]\n{text}"
 
 
@@ -2645,7 +2781,7 @@ async def _fold_span(
     """Fold ONE run of old summaries and operator turns into a single summary."""
     anchor_key = _fold_anchor_key(members)
     before_tokens = sum(estimate_message_tokens(member, rc) for member in members)
-    operator_count = sum(1 for member in members if _is_plain_operator_turn(member))
+    operator_count = sum(1 for member in members if _is_operator_words(member))
     material = "\n\n".join(_strip_injection_patterns(_fold_item_text(m)) for m in members)
     material = _clip_middle(material, summariser_input_cap(rc), rc)
     budget = summary_output_budget(before_tokens, rc, ceiling=rc.compaction_fold_max_output_tokens)
@@ -2707,6 +2843,7 @@ def tier3_has_work(
     protect_tail_from_index: int | None = None,
     keep_recent_turns: int | None = None,
     compact_seeded_history: bool = False,
+    seeds_first_keep_turns: int | None = None,
 ) -> bool:
     """Whether :func:`run_tier3_fold` would find a span to fold."""
     if not history or not rc.compaction_fold_enabled or rc.compaction_fold_max_spans_per_pass < 1:
@@ -2721,6 +2858,7 @@ def tier3_has_work(
             eligible_upper,
             rc,
             compact_seeded_history=compact_seeded_history,
+            seeds_first_keep_turns=seeds_first_keep_turns,
         )
     )
 
@@ -2738,6 +2876,7 @@ async def run_tier3_fold(
     prompts: IPromptTemplateProvider | None = None,
     keep_recent_turns: int | None = None,
     compact_seeded_history: bool = False,
+    seeds_first_keep_turns: int | None = None,
     blob_store: IBlobStore | None = None,
     tenant_id: str = "",
     ledger: Ledger | None = None,
@@ -2762,8 +2901,10 @@ async def run_tier3_fold(
 
     ``keep_recent_turns`` overrides ``rc.compaction_keep_recent_turns`` and
     ``compact_seeded_history`` admits seed-only spans; both are set only by
-    reactive recovery after a provider rejection. A seed-only span's
-    replacement keeps the seed tag.
+    reactive recovery after a provider rejection. ``seeds_first_keep_turns``
+    admits seed-only spans in a routine pass too, all but the newest that many
+    seeded turns, and puts them ahead of the run's own spans under the
+    per-pass cap. A seed-only span's replacement keeps the seed tag.
 
     Mutates ``history`` in place.
     """
@@ -2773,16 +2914,36 @@ async def run_tier3_fold(
     eligible_upper = _effective_eligible_upper(history, keep, protect_tail_from_index, rc)
     if eligible_upper == 0:
         return Tier3Result(spans_folded=0, messages_folded=0, tokens_freed=0)
-    spans = [
-        (start, _bounded_span(history, start, end, rc))
-        for start, end in _fold_spans(
-            history,
-            eligible_upper,
-            rc,
-            compact_seeded_history=compact_seeded_history,
-        )[: rc.compaction_fold_max_spans_per_pass]
+    candidates = _fold_spans(
+        history,
+        eligible_upper,
+        rc,
+        compact_seeded_history=compact_seeded_history,
+        seeds_first_keep_turns=seeds_first_keep_turns,
+    )
+    groups: list[list[tuple[int, int]]] = [candidates]
+    if seeds_first_keep_turns is not None and not compact_seeded_history:
+        # While a seeded span is left the run's own spans wait for a later pass,
+        # as they do in the summarising tier; they are tried in this one only
+        # when every seeded span failed, so a span that fails each time cannot
+        # keep the run's own from ever being folded.
+        seeded_spans = [
+            span
+            for span in candidates
+            if history[span[0]].metadata.get(SESSION_HISTORY_SEED_METADATA_KEY) is True
+        ]
+        if seeded_spans:
+            seeded_set = set(seeded_spans)
+            own_spans = [span for span in candidates if span not in seeded_set]
+            groups = [seeded_spans, own_spans] if own_spans else [seeded_spans]
+    group_spans = [
+        [
+            (start, _bounded_span(history, start, end, rc))
+            for start, end in group[: rc.compaction_fold_max_spans_per_pass]
+        ]
+        for group in groups
     ]
-    if not spans:
+    if not any(group_spans):
         return Tier3Result(spans_folded=0, messages_folded=0, tokens_freed=0)
 
     resolved_prompts = prompts if prompts is not None else bundled_prompt_provider()
@@ -2794,47 +2955,54 @@ async def run_tier3_fold(
     failures: dict[str, int] = {}
 
     batch_size = rc.compaction_summariser_parallelism
-    for offset in range(0, len(spans), batch_size):
-        batch = spans[offset : offset + batch_size]
-        outcomes = await asyncio.gather(
-            *(
-                _fold_span(
-                    history[start:end],
-                    compaction_llm=compaction_llm,
-                    rc=rc,
-                    prompts=resolved_prompts,
-                    model_name=model_name,
-                    observability=observability,
-                    record_request=record_request,
-                    seed_only=all(
-                        message.metadata.get(SESSION_HISTORY_SEED_METADATA_KEY) is True
-                        for message in history[start:end]
-                    ),
-                    blob_store=blob_store,
-                    tenant_id=tenant_id,
+    attempted = 0
+    for spans in group_spans:
+        if folded_spans:
+            break
+        if not spans:
+            continue
+        attempted += len(spans)
+        for offset in range(0, len(spans), batch_size):
+            batch = spans[offset : offset + batch_size]
+            outcomes = await asyncio.gather(
+                *(
+                    _fold_span(
+                        history[start:end],
+                        compaction_llm=compaction_llm,
+                        rc=rc,
+                        prompts=resolved_prompts,
+                        model_name=model_name,
+                        observability=observability,
+                        record_request=record_request,
+                        seed_only=all(
+                            message.metadata.get(SESSION_HISTORY_SEED_METADATA_KEY) is True
+                            for message in history[start:end]
+                        ),
+                        blob_store=blob_store,
+                        tenant_id=tenant_id,
+                    )
+                    for start, end in batch
                 )
-                for start, end in batch
             )
-        )
-        for (start, end), outcome in zip(batch, outcomes, strict=True):
-            if outcome.failure:
-                failures[outcome.failure] = failures.get(outcome.failure, 0) + 1
-            if outcome.replacement is None:
-                continue
-            if ledger is not None:
-                ledger.absorb(
-                    history[start:end],
-                    roles=roles,
-                    is_operator=_is_plain_operator_turn,
-                    skip=_is_compaction_artefact,
-                    source=outcome.pointer,
-                )
-            replacements[start] = outcome.replacement
-            drop.update(range(start + 1, end))
-            state.summarised_turn_ids.add(outcome.anchor_key)
-            folded_spans += 1
-            folded_messages += end - start
-            freed += outcome.tokens_freed
+            for (start, end), outcome in zip(batch, outcomes, strict=True):
+                if outcome.failure:
+                    failures[outcome.failure] = failures.get(outcome.failure, 0) + 1
+                if outcome.replacement is None:
+                    continue
+                if ledger is not None:
+                    ledger.absorb(
+                        history[start:end],
+                        roles=roles,
+                        is_operator=_is_operator_words,
+                        skip=_is_compaction_artefact,
+                        source=outcome.pointer,
+                    )
+                replacements[start] = outcome.replacement
+                drop.update(range(start + 1, end))
+                state.summarised_turn_ids.add(outcome.anchor_key)
+                folded_spans += 1
+                folded_messages += end - start
+                freed += outcome.tokens_freed
 
     if replacements:
         rebuilt: list[Message] = []
@@ -2847,7 +3015,7 @@ async def run_tier3_fold(
         spans_folded=folded_spans,
         messages_folded=folded_messages,
         tokens_freed=freed,
-        spans_attempted=len(spans),
+        spans_attempted=attempted,
         failures=failures,
     )
 
@@ -2863,12 +3031,16 @@ def _floor_units(
     keep_recent_turns: int | None,
     protect_tail_from_index: int | None,
     compact_seeded_history: bool,
+    seeds_first_keep_turns: int | None = None,
 ) -> list[tuple[int, ...]]:
     """The spans the floor may remove, oldest first, as tuples of history positions.
 
     Everything outside the protected set: the kept tail and the in-flight
     batch, the first user turn (this run's task), the ledger, frozen reference
-    blocks, and — outside reactive recovery — turns seeded from an earlier run.
+    blocks, and — outside reactive recovery — turns seeded from an earlier run,
+    except that a routine pass working through seeded turns first
+    (``seeds_first_keep_turns``) may take all but the newest of them, and takes
+    them before any of this run's own spans.
     Earlier summaries, folds and operator turns are all removable here: an
     operator turn's words are in the ledger before it goes, and a summary is
     already the lossy copy. Tool pairing stays whole because a span is a
@@ -2883,8 +3055,14 @@ def _floor_units(
     first_user = _first_user_turn_index(history)
     if first_user is not None:
         protected.add(first_user)
-    if not compact_seeded_history:
-        protected.update(_session_history_seed_indices(history))
+    protected.update(
+        _seed_protected_indices(
+            history,
+            compact_seeded_history=compact_seeded_history,
+            seeds_first_keep_turns=seeds_first_keep_turns,
+        )
+    )
+    seeds_eligible = _seeds_eligible(compact_seeded_history, seeds_first_keep_turns)
     units = [
         unit.indices
         for unit in _build_summarisation_units(history, eligible_upper, protected_indices=frozenset(protected))
@@ -2892,7 +3070,7 @@ def _floor_units(
     for idx in range(eligible_upper):
         if idx not in protected and _is_compaction_summary(history[idx]):
             units.append((idx,))
-    if compact_seeded_history:
+    if seeds_eligible:
         # A span mixing an earlier run's turns with this run's cannot carry one
         # provenance in its digest; it stays.
         units = [
@@ -2904,7 +3082,14 @@ def _floor_units(
     # cheapest carrier of what it stands for, and the span a model just
     # summarised in this same pass would otherwise be the first thing removed;
     # a raw span's exact values are in the ledger before it goes.
-    units.sort(key=lambda unit: (_is_compaction_summary(history[unit[0]]), unit[0]))
+    seeds_first = seeds_first_keep_turns is not None and not compact_seeded_history
+    units.sort(
+        key=lambda unit: (
+            seeds_first and history[unit[0]].metadata.get(SESSION_HISTORY_SEED_METADATA_KEY) is not True,
+            _is_compaction_summary(history[unit[0]]),
+            unit[0],
+        )
+    )
     return units
 
 
@@ -2915,13 +3100,15 @@ def removable_indices(
     keep_recent_turns: int | None = None,
     protect_tail_from_index: int | None = None,
     compact_seeded_history: bool = False,
+    seeds_first_keep_turns: int | None = None,
 ) -> frozenset[int]:
     """The history positions a pass may take out of the window at all.
 
     The floor's reach, which is the widest of the tiers': everything outside
     the protected set. The rest — the task, the ledger, reference blocks, the
-    kept tail and the unread batch, and seeded turns outside reactive recovery —
-    stays whatever the pass does, and is as fixed a cost as the system prompt.
+    kept tail and the unread batch, and the seeded turns the pass may not take
+    (all of them outside reactive recovery unless it works through seeded turns
+    first, then the newest few) — stays whatever the pass does, and is as fixed a cost as the system prompt.
     """
     return frozenset(
         idx
@@ -2931,6 +3118,7 @@ def removable_indices(
             keep_recent_turns=keep_recent_turns,
             protect_tail_from_index=protect_tail_from_index,
             compact_seeded_history=compact_seeded_history,
+            seeds_first_keep_turns=seeds_first_keep_turns,
         )
         for idx in unit
     )
@@ -2943,6 +3131,7 @@ def floor_has_work(
     keep_recent_turns: int | None = None,
     protect_tail_from_index: int | None = None,
     compact_seeded_history: bool = False,
+    seeds_first_keep_turns: int | None = None,
 ) -> bool:
     """Whether :func:`run_floor` has anything it could remove."""
     return bool(
@@ -2952,6 +3141,7 @@ def floor_has_work(
             keep_recent_turns=keep_recent_turns,
             protect_tail_from_index=protect_tail_from_index,
             compact_seeded_history=compact_seeded_history,
+            seeds_first_keep_turns=seeds_first_keep_turns,
         )
     )
 
@@ -2994,6 +3184,7 @@ async def run_floor(
     keep_recent_turns: int | None = None,
     protect_tail_from_index: int | None = None,
     compact_seeded_history: bool = False,
+    seeds_first_keep_turns: int | None = None,
     ledger: Ledger | None = None,
     roles: ToolRoleMap = EMPTY_TOOL_ROLE_MAP,
     blob_store: IBlobStore | None = None,
@@ -3019,6 +3210,7 @@ async def run_floor(
         keep_recent_turns=keep_recent_turns,
         protect_tail_from_index=protect_tail_from_index,
         compact_seeded_history=compact_seeded_history,
+        seeds_first_keep_turns=seeds_first_keep_turns,
     )
     if free_target_tokens <= 0:
         return FloorResult(messages_dropped=0, tokens_freed=0, reached=False)
@@ -3048,7 +3240,7 @@ async def run_floor(
             ledger.absorb(
                 members,
                 roles=roles,
-                is_operator=_is_plain_operator_turn,
+                is_operator=_is_operator_words,
                 skip=_is_compaction_artefact,
                 tool_names=tool_names,
                 source=pointer,
@@ -3129,9 +3321,12 @@ def place_ledger(
     """Put the rendered ledger back into ``history``; return its size in tokens.
 
     Every earlier ledger message is removed and one is inserted, rebuilt from
-    ``ledger``. When the result is the same text at the same place, the
-    existing message object is kept, so a pass that recorded nothing new does
-    not look like a rewrite to anything comparing the history by identity.
+    ``ledger``. When the result is the same text, seed tag and recorded state
+    at the same place, the existing message object is kept, so a pass that
+    recorded nothing new does not look like a rewrite to anything comparing the
+    history by identity; a state that changed without changing the text (an
+    entry recorded but not shown) is a rewrite, so the message never carries
+    less than the ledger knows.
     """
     existing = [idx for idx, message in enumerate(history) if is_ledger(message)]
     fresh = ledger_message(ledger, rc)
@@ -3143,7 +3338,12 @@ def place_ledger(
         current = history[existing[0]]
         without = history[: existing[0]] + history[existing[0] + 1 :]
         position = _ledger_position(without, protect_tail_from_index)
-        if position == existing[0] and current.text == fresh.text:
+        if (
+            position == existing[0]
+            and current.text == fresh.text
+            and is_seeded_message(current) == is_seeded_message(fresh)
+            and current.metadata.get(LEDGER_METADATA_KEY) == fresh.metadata.get(LEDGER_METADATA_KEY)
+        ):
             return estimate_message_tokens(current, rc)
     if existing:
         history[:] = [message for message in history if not is_ledger(message)]

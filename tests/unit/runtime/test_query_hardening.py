@@ -32,6 +32,7 @@ from protocore.contracts.types import (
     ToolUseBlock,
 )
 from protocore.prompts import bundled_prompt_provider
+from protocore.runtime.context.ledger import is_ledger
 from protocore.runtime.events import EventType, TurnEvent
 from protocore.runtime.loop_state import LoopState
 
@@ -1148,6 +1149,13 @@ async def test_force_compaction_shrinks_seeded_cross_run_history(
         message.metadata.get(SESSION_HISTORY_SEED_METADATA_KEY) is True
         for message in history[:-3]
     )
+    # The ledger quotes the seeded questions before they are summarised; it was
+    # read from seeded messages only, so it carries the seed tag and the run
+    # does not hand it to the store.
+    ledgers = [message for message in history if is_ledger(message)]
+    assert len(ledgers) == 1
+    assert ledgers[0].metadata.get(SESSION_HISTORY_SEED_METADATA_KEY) is True
+    assert "prior task " in ledgers[0].text and "another prior task " in ledgers[0].text
     persistable = [
         message
         for message in history
@@ -1227,7 +1235,7 @@ async def test_proactive_force_compaction_keeps_seeds_and_routine_window(
     from protocore.runtime.context.compaction import CompactionState
     from protocore.runtime.context.manager import ContextManager
 
-    rc = LoopConstants(model_context_window=65_536)
+    rc = LoopConstants(model_context_window=65_536, compaction_seeded_turns_first_enabled=False)
     history = _seeded_incident_history()
     before = [message.model_dump_json() for message in history]
     llm = in_memory_runtime["llm"]
@@ -1245,6 +1253,46 @@ async def test_proactive_force_compaction_keeps_seeds_and_routine_window(
 
     assert llm.calls == ()
     assert [message.model_dump_json() for message in history] == before
+
+
+@pytest.mark.asyncio
+async def test_proactive_force_compaction_with_the_default_takes_earlier_turns_and_keeps_the_rest(
+    in_memory_runtime,
+) -> None:
+    """The default routine pass condenses the seed's turns, but only the ones it may.
+
+    The task, the operator's earlier questions and the newest seeded turn stay
+    whole, a replacement keeps the seed tag, and the emergency profile that
+    recovery uses (which would shrink the history to a fraction) is not applied.
+    """
+    from protocore.runtime.context.compaction import CompactionState
+    from protocore.runtime.context.manager import ContextManager
+
+    rc = LoopConstants(model_context_window=65_536)
+    assert rc.compaction_seeded_turns_first_enabled and rc.compaction_seed_min_keep_turns == 1
+    history = _seeded_incident_history()
+    before = [message.model_dump_json() for message in history]
+    llm = in_memory_runtime["llm"]
+    for _ in range(4):
+        llm.queue_response(text="condensed earlier answer")
+    manager = ContextManager(rc=rc, blob_store=in_memory_runtime["blobs"], compaction_llm=llm)
+
+    attempt = await manager.force_compaction(
+        history=history,
+        compaction_state=CompactionState(),
+        tenant_id="tenant",
+        model_name="model",
+    )
+
+    assert len(llm.calls) >= 1
+    after = [message.model_dump_json() for message in history]
+    # The task, the questions the operator typed and the newest seeded turn are untouched.
+    assert after[-1] == before[-1] and history[-1].text == "CURRENT TASK VERBATIM"
+    assert before[0] in after and before[3] in after and before[4] in after
+    # What changed was a seeded span, and its replacement is still a seeded message.
+    assert after != before
+    assert all(message.metadata.get(SESSION_HISTORY_SEED_METADATA_KEY) is True for message in history[:-1])
+    assert attempt.tokens_after > attempt.tokens_before // 4
 
 
 @pytest.mark.asyncio
@@ -1339,8 +1387,9 @@ def _filler_of_about(tokens: int, rc: LoopConstants) -> str:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("seeds_first", [False, True])
 async def test_a_proactive_pass_that_freed_nothing_does_not_forfeit_reactive_compaction(
-    engine_factory, in_memory_runtime
+    engine_factory, in_memory_runtime, seeds_first: bool
 ) -> None:
     """The proactive window fires on seed-only history, frees nothing, and must not
     stand in for the reactive pass the provider's rejection is owed.
@@ -1356,6 +1405,7 @@ async def test_a_proactive_pass_that_freed_nothing_does_not_forfeit_reactive_com
         model_context_window=65_536,
         request_context_safety_tokens=2_048,
         llm_output_max_tokens_ratio=0.25,
+        compaction_seeded_turns_first_enabled=seeds_first,
     )
     summariser = InMemoryLLMProvider()
     for _ in range(8):
@@ -1391,10 +1441,16 @@ async def test_a_proactive_pass_that_freed_nothing_does_not_forfeit_reactive_com
         for evt in events
         if evt.type is EventType.COMPACTION_STARTED
     ]
-    assert "reactive_413" in reasons
     assert engine.state is LoopState.COMPLETED
     assert llm.attempts[-1][2] is True
-    assert len(summariser.calls) >= 1
+    if not seeds_first:
+        assert "reactive_413" in reasons
+        assert len(summariser.calls) >= 1
+    else:
+        # With the default the proactive pass takes the earlier turns itself (here
+        # the floor removes one), so the request fits without the provider having
+        # to reject it first.
+        assert reasons and "reactive_413" not in reasons
 
 
 @pytest.mark.asyncio

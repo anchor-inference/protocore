@@ -6,6 +6,56 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **A routine compaction pass took the run's own results before the turns the
+  seed carried in.** Masking is oldest first, but summarising, the fold and the
+  floor left every seeded message alone outside recovery from a provider
+  rejection, so once masking was spent a run behind a large seed had its own
+  tool results summarised or removed while the earlier turns stayed whole. With
+  `compaction_seeded_turns_first_enabled` (default on) each of those tiers now
+  takes seeded spans first, oldest first, and reaches the run's own spans only
+  when none is left. A seeded span is never joined with the run's messages and
+  its replacement keeps the seed tag, so it is still left out when the run is
+  persisted; the task, the ledger, reference blocks, the kept tail and the
+  unread tool batch stay protected. `compaction_seed_min_keep_turns` (default 1)
+  keeps the newest seeded turns whole, the previous question and its answer.
+  A seeded operator question is quoted like any other: summarising leaves it
+  whole, and the fold and the floor (and recovery) copy it into the ledger
+  verbatim before they condense or remove it. The fold takes only seeded spans
+  while one is left, and the run's own when every seeded span of the pass
+  failed. Recovery after a rejection is unchanged in what it may take. The
+  setting decides only this order: with it off, summarising, the fold and the
+  floor leave seeded messages alone in a routine pass, as before. How the
+  ledger treats earlier runs (the next entry) follows from a message's seed
+  tag and applies whatever the setting says, so a ledger built only from
+  masked seeded outputs is seed-tagged and not persisted either way. The
+  ledger is never fold material: the fold passes over it even when it is
+  seed-tagged.
+- **Earlier runs' questions no longer crowd this run's exact values out of the
+  ledger.** Quotes of operator questions carried in by a session seed stand in
+  a section of their own, kept before this run's quotes whatever order they
+  were absorbed in, and take only what this run's quotes, identifiers, files,
+  open tasks and failures leave unused, up to the new
+  `compaction_ledger_seeded_quote_share` (default 0.25) of the ledger's
+  budget. The section's heading and one line saying how many quotes are not
+  shown, and where their text is, are set aside before this run's values take
+  their room, so the earlier words are quoted or named in every ledger that
+  holds them, however full it is. Values read from a seeded message rank behind
+  this run's. Earlier runs' failures, questions and files keep their time order
+  (the oldest are trimmed first), and an earlier run's plan is shown as such
+  after this run's items: of two plans the later by time stands, whichever a
+  pass met first, an earlier run's never replaces this run's, and this run's
+  drops the earlier run's. The state a run persists keeps at most 32,000
+  characters of earlier runs' quotes (the newest always stays); older ones are
+  counted and named in the omission line, and the transcript holds their
+  text. A ledger read only from seeded messages is tagged as seeded, so the run
+  does not persist it; one that holds anything of this run is persisted, and a
+  seeded copy of it is read back as an earlier run's. A passage said again
+  counts where it was said last. A ledger message is replaced when its
+  recorded state changed even if its text did not. The fold labels an earlier
+  run's question as such for the summariser.
+
 ## [2.0.0b4] - 2026-11-29
 
 ### Fixed
