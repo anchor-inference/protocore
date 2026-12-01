@@ -9,6 +9,10 @@ replaces it, and each rule that keeps it safe:
 
 * seeded spans go first, and the run's own results stay as they were while any
   are left;
+* the order is not the depth: a pass stops once the prompt is where it aims,
+  counting the seeded turns as fixed, whichever of the estimate and the
+  provider's count opened it, and leaves the newest seeded turns' answers, up
+  to a share of the window;
 * a span is never part seeded and part the run's, and a replacement for a
   seeded span carries the seed tag;
 * the newest ``compaction_seed_min_keep_turns`` seeded turns stay whole;
@@ -17,6 +21,7 @@ replaces it, and each rule that keeps it safe:
 """
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 
@@ -37,8 +42,10 @@ from protocore.contracts.types import (
 from protocore.runtime.context.budgets import derive_budgets
 from protocore.runtime.context.compaction import (
     CompactionState,
+    _expected_summary_tokens,
     _floor_units,
     _seed_protected_indices,
+    _seeded_answer_indices,
     estimate_history_tokens,
     estimate_message_tokens,
     floor_has_work,
@@ -686,7 +693,7 @@ async def test_earlier_questions_do_not_push_this_runs_masked_values_out_of_the_
     rc = _rc()
     history, ids = _crowded_history(rc)
 
-    await _routine(_manager(rc, None), history, rc, over=20_000)
+    await _routine(_manager(rc, None), history, rc, over=22_000)
 
     window = "".join(_blob(m) for m in history if not is_ledger(m))
     gone = [value for value in ids if value not in window]
@@ -1002,3 +1009,529 @@ async def test_with_the_setting_off_the_ledger_still_reads_masked_seeded_outputs
     ledgers = _ledger_messages(history)
     assert len(ledgers) == 1 and "https://earlier.example.test/run0/api" in ledgers[0].text
     assert _seeded(ledgers[0])
+
+
+# --- depth: the order is seeds first, the amount is what the prompt is over by ---
+
+
+def _three_seeded_turns(rc: LoopConstants) -> list[Message]:
+    return _seeded_turns(rc, turns=3, tokens=5_000)
+
+
+def _seed_answers() -> list[str]:
+    return [f"{_SEED_MARK}-{n} answer" for n in range(3)]
+
+
+@pytest.mark.asyncio
+async def test_a_pass_that_is_satisfied_by_one_seeded_turn_leaves_the_later_ones_and_every_answer() -> None:
+    rc = _rc(compaction_seed_min_keep_turns=1)
+    history = _three_seeded_turns(rc) + _own_run(rc, rounds=2)
+    own_before = _own_results(history)
+    llm = _Summariser()
+
+    attempt = await _routine(_manager(rc, llm), history, rc, over=1_500)
+
+    assert attempt.outcome in {"below_target", "below_trigger"}
+    # The oldest seeded turn's tool exchange was condensed; nothing later was asked for.
+    assert not _alive(history, f"{_SEED_MARK}-0 detail")
+    assert _alive(history, f"{_SEED_MARK}-1 detail")
+    assert _alive(history, f"{_SEED_MARK}-2 detail")
+    assert len(llm.prompts) == 1 and _SEED_MARK + "-0" in llm.prompts[0]
+    # Every earlier answer and question is still there word for word, and so is this run's work.
+    for answer in _seed_answers():
+        assert any(m.role is MessageRole.assistant and m.text == answer for m in history), answer
+    assert all(any(f"{_SEED_MARK}-{n} question" in m.text for m in history) for n in range(3))
+    assert _own_results(history) == own_before
+    _check_provenance(history)
+
+
+@pytest.mark.asyncio
+async def test_the_depth_does_not_depend_on_how_many_seeded_turns_there_are() -> None:
+    rc = _rc(compaction_seed_min_keep_turns=1)
+    shallow = _seeded_turns(rc, turns=3, tokens=5_000) + _own_run(rc, rounds=2)
+    deep = _seeded_turns(rc, turns=6, tokens=5_000) + _own_run(rc, rounds=2)
+
+    a = await _routine(_manager(rc, _Summariser()), shallow, rc, over=1_500)
+    b = await _routine(_manager(rc, _Summariser()), deep, rc, over=1_500)
+
+    assert a.tier2 is not None and b.tier2 is not None
+    assert a.tier2.turns_summarised == b.tier2.turns_summarised
+
+
+@pytest.mark.asyncio
+async def test_seeded_turns_holding_the_prompt_at_the_trigger_do_not_stop_the_summariser() -> None:
+    """The kept seeded turn and the overhead already fill the trigger: the older turns still go, first."""
+    rc = _rc(compaction_seed_min_keep_turns=1)
+    history = _seeded_turns(rc, turns=4, tokens=5_000) + _own_run(rc, rounds=2)
+    trigger = derive_budgets(rc).compaction_trigger_tokens
+    open_to_seeds_first = removable_indices(history, rc, seeds_first_keep_turns=1)
+    held = sum(estimate_message_tokens(m, rc) for i, m in enumerate(history) if i not in open_to_seeds_first)
+    llm = _Summariser()
+
+    attempt = await _manager(rc, llm).run_compaction(
+        history=history,
+        compaction_state=CompactionState(),
+        tenant_id="tenant",
+        model_name="model",
+        overhead_tokens=trigger - held - 12_000,
+    )
+
+    assert attempt.fixed_tokens >= trigger
+    assert llm.prompts, "the summariser was skipped although seeded turns were open to it"
+    assert all(_OWN_MARK not in prompt for prompt in llm.prompts)
+    assert not _alive(history, f"{_SEED_MARK}-0 detail")
+    assert _alive(history, f"{_SEED_MARK}-3 detail")
+    assert attempt.prompt_after <= trigger
+
+
+@pytest.mark.asyncio
+async def test_a_floor_never_replaces_a_seeded_answer_with_a_digest() -> None:
+    rc = _rc(compaction_seed_min_keep_turns=0)
+    history = _three_seeded_turns(rc) + _own_run(rc, rounds=2)
+
+    attempt = await _routine(_manager(rc, None), history, rc, over=8_000)
+
+    assert attempt.floor is not None and attempt.floor.messages_dropped > 0
+    for answer in _seed_answers():
+        assert any(m.role is MessageRole.assistant and m.text == answer for m in history), answer
+    _check_provenance(history)
+
+
+def test_the_floor_reaches_a_seeded_answer_only_in_recovery() -> None:
+    rc = _rc(compaction_seed_min_keep_turns=0)
+    history = _three_seeded_turns(rc) + _own_run(rc, rounds=2)
+    answers = {i for i, m in enumerate(history) if m.role is MessageRole.assistant and m.text in _seed_answers()}
+    assert len(answers) == 3
+
+    routine = removable_indices(history, rc, seeds_first_keep_turns=0)
+    recovery = removable_indices(history, rc, compact_seeded_history=True)
+
+    assert not answers & routine
+    assert answers <= recovery
+
+
+def test_narration_before_a_tool_call_is_not_an_answer_and_a_floor_may_take_it() -> None:
+    rc = _rc(compaction_seed_min_keep_turns=0)
+    history = _seeded_turns(rc, turns=1) + _own_run(rc, rounds=1)
+    narration = Message(
+        role=MessageRole.assistant, content_blocks=[TextBlock(text="NARRATION first look")], metadata=dict(_SEED)
+    )
+    history.insert(2, narration)
+
+    routine = removable_indices(history, rc, seeds_first_keep_turns=0)
+
+    assert 2 in routine
+    assert 4 not in routine, "the answer of the turn is not removable"
+
+
+@pytest.mark.asyncio
+async def test_with_the_setting_off_a_routine_pass_leaves_every_seeded_message_and_aims_as_before() -> None:
+    rc = _rc(compaction_seeded_turns_first_enabled=False)
+    history = _three_seeded_turns(rc) + _own_run(rc, rounds=4)
+    seeded_before = [m.model_dump_json() for m in history if _seeded(m)]
+    removable = removable_indices(history, rc)
+    manager = _manager(rc, _Summariser())
+
+    attempt = await _routine(manager, history, rc, over=6_000)
+
+    assert [m.model_dump_json() for m in history if _seeded(m) and not is_ledger(m)] == seeded_before
+    assert not any(i in removable for i, m in enumerate(history[: len(seeded_before)]) if _seeded(m))
+    # The target is the one the seeded turns being fixed part gives.
+    fixed = attempt.fixed_tokens
+    trigger = attempt.trigger_tokens
+    ceiling = min(trigger, attempt.prompt_before)
+    assert attempt.target_tokens == max(1, fixed + int(max(0, ceiling - fixed) * rc.compaction_target_ratio))
+
+
+# --- depth, round two: the same aim whatever opened the pass, bounded answers ---
+
+
+class _Rounds(_Summariser):
+    """A summariser that counts how many batches of simultaneous calls it was sent."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.in_flight = 0
+        self.rounds = 0
+
+    async def complete_text(self, request: LLMRequest) -> LLMResponse:
+        if self.in_flight == 0:
+            self.rounds += 1
+        self.in_flight += 1
+        try:
+            await asyncio.sleep(0)
+            return await super().complete_text(request)
+        finally:
+            self.in_flight -= 1
+
+
+def _answer_turns(rc: LoopConstants, *, turns: int, answer_tokens: int, tool_tokens: int = 300) -> list[Message]:
+    history: list[Message] = []
+    for n in range(turns):
+        mark = f"{_SEED_MARK}-{n}"
+        history.append(_user(f"{mark} question", seeded=True))
+        history.extend(_round(f"seed-call-{n}", mark, tool_tokens, rc, seeded=True))
+        history.append(_assistant(_text(f"ANSWER-{n}", answer_tokens, rc), seeded=True))
+    return history
+
+
+def _answers_left(history: list[Message]) -> list[int]:
+    return [
+        n
+        for n in range(8)
+        if any(m.role is MessageRole.assistant and f"ANSWER-{n} " in m.text and not _is_replacement(m) for m in history)
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("below", [200, 2_000])
+async def test_a_pass_the_provider_count_opened_takes_the_depth_it_has_with_the_setting_off(below: int) -> None:
+    """The estimate is under the trigger while the gate saw the prompt over it: the aim is the same either way."""
+
+    async def run(enabled: bool) -> tuple[Any, list[Message], _Summariser]:
+        rc = _rc(compaction_seeded_turns_first_enabled=enabled, compaction_seed_min_keep_turns=1)
+        history = _seeded_turns(rc, turns=5, tokens=5_000) + _own_run(rc, rounds=3, tokens=2_500)
+        llm = _Summariser()
+        attempt = await _routine(_manager(rc, llm), history, rc, over=-below)
+        return attempt, history, llm
+
+    on, on_history, on_llm = await run(True)
+    off, _off_history, off_llm = await run(False)
+
+    assert on.prompt_before <= on.trigger_tokens
+    assert on.target_tokens == off.target_tokens and on.fixed_tokens == off.fixed_tokens
+    assert on.prompt_after <= on.target_tokens
+    assert len(on_llm.prompts) == len(off_llm.prompts) == 1
+    # One seeded turn was enough; the later ones are as they were, and the run's own work too.
+    assert not _alive(on_history, f"{_SEED_MARK}-0 detail")
+    assert all(_alive(on_history, f"{_SEED_MARK}-{n} detail") for n in range(1, 5))
+    assert all(_alive(on_history, f"{_OWN_MARK}-{n} detail") for n in range(3))
+    assert abs((on.prompt_before - on.prompt_after) - (off.prompt_before - off.prompt_after)) < 1_000
+
+
+@pytest.mark.asyncio
+async def test_a_pass_whose_fixed_part_is_the_seed_aims_a_margin_under_the_trigger() -> None:
+    rc = _rc(compaction_seed_min_keep_turns=1)
+    trigger = derive_budgets(rc).compaction_trigger_tokens
+    assert rc.compaction_seeded_target_margin_ratio == 0.05
+
+    async def aim(**overrides: Any) -> Any:
+        rc = _rc(compaction_seed_min_keep_turns=1, **overrides)
+        history = _seeded_turns(rc, turns=6, tokens=4_000) + _own_run(rc, rounds=2, tokens=1_500)
+        open_without_seeds = removable_indices(history, rc)
+        held = sum(estimate_message_tokens(m, rc) for i, m in enumerate(history) if i not in open_without_seeds)
+        return await _manager(rc, _Summariser()).run_compaction(
+            history=history,
+            compaction_state=CompactionState(),
+            tenant_id="tenant",
+            model_name="model",
+            overhead_tokens=trigger - held + 1_000,
+        )
+
+    default = await aim()
+    flush = await aim(compaction_seeded_target_margin_ratio=0.0)
+
+    assert default.fixed_tokens >= trigger
+    assert default.target_tokens == trigger - int(trigger * 0.05)
+    assert default.prompt_after <= default.target_tokens
+    assert flush.target_tokens == trigger
+
+
+def test_the_margin_is_a_fraction_of_the_trigger() -> None:
+    for bad in (-0.1, 1.0):
+        with pytest.raises(ValidationError):
+            LoopConstants(compaction_seeded_target_margin_ratio=bad)
+
+
+# --- answers are protected newest first, within a share of the window ---------
+
+
+def test_the_answers_of_a_typical_seed_are_all_protected_by_default() -> None:
+    """About 10k tokens of answers in a 49k window stay as they were said."""
+    rc = LoopConstants(model_context_window=49_152, compaction_keep_recent_turns=2)
+    history = _answer_turns(rc, turns=5, answer_tokens=2_000)
+    answers = {
+        i for i, m in enumerate(history) if m.role is MessageRole.assistant and "ANSWER-" in m.text
+    }
+
+    assert len(answers) == 5
+    assert _seeded_answer_indices(history, rc) == answers
+
+
+def test_answers_past_the_share_are_open_oldest_first() -> None:
+    rc = _rc()
+    history = _answer_turns(rc, turns=4, answer_tokens=7_000)
+    answers = [i for i, m in enumerate(history) if m.role is MessageRole.assistant and "ANSWER-" in m.text]
+    share = rc.compaction_seeded_answers_protected_share
+    assert share == 0.25 and 2 * 7_000 < _WINDOW * share < 3 * 7_000
+
+    assert _seeded_answer_indices(history, rc) == frozenset(answers[2:])
+    assert _seeded_answer_indices(history, _rc(compaction_seeded_answers_protected_share=0.0)) == frozenset()
+    assert _seeded_answer_indices(history, _rc(compaction_seeded_answers_protected_share=1.0)) == frozenset(answers)
+
+
+def test_the_share_is_a_fraction_of_the_window() -> None:
+    for bad in (-0.1, 1.1):
+        with pytest.raises(ValidationError):
+            LoopConstants(compaction_seeded_answers_protected_share=bad)
+
+
+@pytest.mark.asyncio
+async def test_a_routine_pass_over_a_seed_of_large_answers_ends_under_its_target() -> None:
+    rc = _rc(compaction_seed_min_keep_turns=1)
+    history = _answer_turns(rc, turns=4, answer_tokens=7_000) + _own_run(rc, rounds=2, tokens=1_000)
+    own_before = _own_results(history)
+    trigger = derive_budgets(rc).compaction_trigger_tokens
+    llm = _Summariser()
+
+    attempt = await _routine(_manager(rc, llm), history, rc, over=3_000)
+
+    assert attempt.fixed_tokens >= trigger, "the answers alone hold the fixed part at the trigger"
+    assert attempt.target_tokens < trigger
+    assert attempt.prompt_after <= attempt.target_tokens
+    assert attempt.outcome == "below_target"
+    # The oldest answer was summarised, the newer ones are as said (the newest turn's whole anyway), and this
+    # run's work was not touched.
+    assert _answers_left(history) == [1, 2, 3]
+    assert _own_results(history) == own_before
+    _check_provenance(history)
+
+
+@pytest.mark.asyncio
+async def test_a_forced_pass_over_a_seed_of_large_answers_ends_under_the_emergency_line() -> None:
+    rc = _rc(compaction_seed_min_keep_turns=1)
+    history = _answer_turns(rc, turns=4, answer_tokens=7_000) + _own_run(rc, rounds=2, tokens=1_000)
+    budgets = derive_budgets(rc)
+
+    attempt = await _manager(rc, _Summariser()).force_compaction(
+        history=history,
+        compaction_state=CompactionState(),
+        tenant_id="tenant",
+        model_name="model",
+        overhead_tokens=budgets.compaction_emergency_tokens + 2_000 - estimate_history_tokens(history, rc),
+    )
+
+    assert attempt.prompt_after <= attempt.target_tokens <= budgets.compaction_trigger_tokens
+    assert attempt.outcome == "below_target"
+    assert attempt.prompt_after <= budgets.compaction_emergency_tokens
+    assert 0 not in _answers_left(history) and 3 in _answers_left(history)
+
+
+@pytest.mark.asyncio
+async def test_a_pass_that_ends_above_the_trigger_is_not_reported_as_below_target() -> None:
+    """The overhead alone is over the trigger: so is the target, and the label says so."""
+    rc = _rc(compaction_seed_min_keep_turns=1)
+    history = _answer_turns(rc, turns=4, answer_tokens=2_000) + _own_run(rc, rounds=2, tokens=1_000)
+    trigger = derive_budgets(rc).compaction_trigger_tokens
+
+    attempt = await _routine(_manager(rc, _Summariser()), history, rc, over=40_000)
+
+    assert attempt.target_tokens >= trigger
+    assert attempt.prompt_after > trigger
+    assert attempt.outcome in {"above_trigger", "at_floor"}
+
+
+# --- the answers a pass keeps are bounded by the room under the trigger -------
+
+
+def test_the_answers_kept_are_bounded_by_the_room_a_pass_gives_them() -> None:
+    rc = _rc()
+    history = _answer_turns(rc, turns=4, answer_tokens=3_000)
+    answers = [i for i, m in enumerate(history) if m.role is MessageRole.assistant and "ANSWER-" in m.text]
+    assert _seeded_answer_indices(history, rc) == frozenset(answers)
+
+    assert _seeded_answer_indices(history, rc, budget_tokens=0) == frozenset()
+    assert _seeded_answer_indices(history, rc, budget_tokens=7_000) == frozenset(answers[2:])
+    # The room never raises the share's own ceiling.
+    assert _seeded_answer_indices(history, rc, budget_tokens=10**9) == frozenset(answers)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("overhead", [34_000, 38_000])
+async def test_answers_do_not_hold_a_routine_pass_over_the_trigger_when_the_overhead_is_large(overhead: int) -> None:
+    """Whole answers inside the share of the window, but no room left under the trigger for them."""
+    rc = _rc(compaction_seed_min_keep_turns=1)
+    history = _answer_turns(rc, turns=4, answer_tokens=3_800, tool_tokens=2_000) + _own_run(rc, rounds=6, tokens=2_500)
+    trigger = derive_budgets(rc).compaction_trigger_tokens
+    llm = _Summariser()
+    answers = [i for i, m in enumerate(history) if m.role is MessageRole.assistant and "ANSWER-" in m.text]
+    assert sum(estimate_message_tokens(history[i], rc) for i in answers) < _WINDOW * rc.compaction_seeded_answers_protected_share
+
+    attempt = await _manager(rc, llm).run_compaction(
+        history=history,
+        compaction_state=CompactionState(),
+        tenant_id="tenant",
+        model_name="model",
+        overhead_tokens=overhead,
+    )
+
+    assert attempt.prompt_before > trigger
+    assert llm.prompts, "the summariser was skipped"
+    assert attempt.prompt_after <= trigger
+    assert attempt.outcome in {"below_target", "below_trigger"}
+    # Not every answer stayed: the room under the trigger did not hold them all, and the oldest went first.
+    left = _answers_left(history)
+    assert 3 in left and 0 not in left
+
+
+# --- a forced pass works in the units of the measured prompt ------------------
+
+
+def _shape(history: list[Message]) -> list[dict[str, Any]]:
+    return [m.model_dump(mode="json", exclude={"created_at"}) for m in history]
+
+
+async def _forced_under_the_trigger(rc: LoopConstants, *, measured: int | None) -> tuple[Any, list[Message], _Summariser]:
+    history = _seeded_turns(rc, turns=6, tokens=5_000) + _own_run(rc, rounds=1, tokens=1_000)
+    trigger = derive_budgets(rc).compaction_trigger_tokens
+    llm = _Summariser()
+    attempt = await _manager(rc, llm).force_compaction(
+        history=history,
+        compaction_state=CompactionState(),
+        tenant_id="tenant",
+        model_name="model",
+        overhead_tokens=trigger - 1_000 - estimate_history_tokens(history, rc),
+        measured_prompt_tokens=measured,
+    )
+    return attempt, history, llm
+
+
+@pytest.mark.asyncio
+async def test_a_forced_pass_the_provider_count_opened_frees_seeded_turns_though_the_estimate_is_under() -> None:
+    rc = _rc(compaction_seed_min_keep_turns=1)
+    budgets = derive_budgets(rc)
+    measured = budgets.compaction_emergency_tokens + 2_000
+
+    attempt, history, llm = await _forced_under_the_trigger(rc, measured=measured)
+
+    assert attempt.prompt_before == measured
+    assert attempt.prompt_after <= attempt.target_tokens <= budgets.compaction_trigger_tokens
+    assert attempt.prompt_before - attempt.prompt_after >= measured - budgets.compaction_trigger_tokens
+    assert llm.prompts
+    assert not _alive(history, f"{_SEED_MARK}-0 detail")
+    assert _alive(history, f"{_OWN_MARK}-0 detail")
+    assert _alive(history, f"{_SEED_MARK}-5 detail")
+
+
+@pytest.mark.asyncio
+async def test_a_forced_pass_that_frees_nothing_says_so() -> None:
+    """Without the measured count the estimate is under the trigger and no seeded turn is the pass's to take."""
+    rc = _rc(compaction_seed_min_keep_turns=1)
+
+    attempt, _history, llm = await _forced_under_the_trigger(rc, measured=None)
+
+    assert attempt.tokens_after == attempt.tokens_before
+    assert attempt.outcome == "unchanged"
+    assert not llm.prompts
+
+
+@pytest.mark.asyncio
+async def test_a_measured_prompt_under_the_estimate_changes_nothing() -> None:
+    rc = _rc(compaction_seed_min_keep_turns=1)
+
+    plain, plain_history, _ = await _forced_under_the_trigger(rc, measured=None)
+    lower, lower_history, _ = await _forced_under_the_trigger(rc, measured=plain.prompt_before - 3_000)
+
+    assert (lower.target_tokens, lower.prompt_after, lower.outcome) == (
+        plain.target_tokens,
+        plain.prompt_after,
+        plain.outcome,
+    )
+    assert _shape(lower_history) == _shape(plain_history)
+
+
+@pytest.mark.asyncio
+async def test_with_the_setting_off_the_measured_prompt_is_not_used() -> None:
+    off = _rc(compaction_seeded_turns_first_enabled=False)
+
+    plain, plain_history, _ = await _forced_under_the_trigger(off, measured=None)
+    measured, measured_history, _ = await _forced_under_the_trigger(
+        off, measured=derive_budgets(off).compaction_emergency_tokens + 2_000
+    )
+
+    assert (measured.target_tokens, measured.fixed_tokens, measured.prompt_before) == (
+        plain.target_tokens,
+        plain.fixed_tokens,
+        plain.prompt_before,
+    )
+    assert _shape(measured_history) == _shape(plain_history)
+
+
+# --- tier 2 sizes its batches by what a summary frees ------------------------
+
+
+def test_a_summary_is_expected_to_cost_its_wrapper_and_its_output_budget() -> None:
+    rc = _rc()
+    small = _expected_summary_tokens("anchor", 600, rc)
+    large = _expected_summary_tokens("anchor", 1_000_000, rc)
+
+    assert small > rc.compaction_summary_min_output_tokens
+    assert large > rc.compaction_summary_max_output_tokens
+    assert large - small == rc.compaction_summary_max_output_tokens - rc.compaction_summary_min_output_tokens
+
+
+@pytest.mark.asyncio
+async def test_a_pass_owed_several_small_seeded_units_does_not_send_them_in_extra_rounds() -> None:
+    rc = _rc(compaction_seed_min_keep_turns=1)
+    history = _seeded_turns(rc, turns=12, tokens=600) + _own_run(rc, rounds=2, tokens=1_500)
+    llm = _Rounds()
+
+    attempt = await _routine(_manager(rc, llm), history, rc, over=2_000)
+
+    assert attempt.prompt_after <= attempt.target_tokens
+    assert all(_alive(history, f"{_OWN_MARK}-{n} detail") for n in range(2))
+    assert len(llm.prompts) >= 8
+    assert llm.rounds <= 3, (len(llm.prompts), llm.rounds)
+
+
+@pytest.mark.asyncio
+async def test_a_pass_owed_a_little_after_the_seeded_turns_does_not_summarise_a_whole_batch_of_the_runs_results() -> None:
+    """The kept seeded turn is all that is left of the seed, so the owed tokens come from this run's own work."""
+    rc = _rc(compaction_seed_min_keep_turns=1)
+    history = _seeded_turns(rc, turns=1, tokens=2_000) + _own_run(rc, rounds=8, tokens=3_000)
+    llm = _Rounds()
+
+    attempt = await _routine(_manager(rc, llm), history, rc, over=500)
+
+    assert attempt.prompt_after <= attempt.target_tokens
+    assert 0 < len(llm.prompts) < rc.compaction_summariser_parallelism, len(llm.prompts)
+    # The newest of this run's rounds were not sent to be summarised for a few thousand tokens.
+    assert all(_alive(history, f"{_OWN_MARK}-{n} detail") for n in range(4, 8))
+
+
+@pytest.mark.asyncio
+async def test_with_the_setting_off_this_runs_summaries_go_out_in_whole_batches() -> None:
+    rc = _rc(compaction_seeded_turns_first_enabled=False)
+    history = _seeded_turns(rc, turns=1, tokens=2_000) + _own_run(rc, rounds=8, tokens=3_000)
+    llm = _Rounds()
+
+    await _routine(_manager(rc, llm), history, rc, over=500)
+
+    assert len(llm.prompts) == rc.compaction_summariser_parallelism
+
+
+@pytest.mark.asyncio
+async def test_a_host_that_seeds_nothing_takes_no_notice_of_the_measured_prompt_or_sized_batches() -> None:
+    async def run(measured: int | None) -> tuple[Any, list[Message], _Summariser]:
+        rc = _rc()
+        history = _own_run(rc, rounds=8, tokens=3_000)
+        llm = _Summariser()
+        trigger = derive_budgets(rc).compaction_trigger_tokens
+        attempt = await _manager(rc, llm).run_compaction(
+            history=history,
+            compaction_state=CompactionState(),
+            tenant_id="tenant",
+            model_name="model",
+            overhead_tokens=trigger + 500 - estimate_history_tokens(history, rc),
+            measured_prompt_tokens=measured,
+        )
+        return attempt, history, llm
+
+    plain, plain_history, plain_llm = await run(None)
+    measured, measured_history, measured_llm = await run(derive_budgets(_rc()).compaction_emergency_tokens)
+
+    assert (measured.target_tokens, measured.prompt_after) == (plain.target_tokens, plain.prompt_after)
+    assert _shape(measured_history) == _shape(plain_history)
+    # Whole batches, as without the setting: nothing here is sized to what is owed.
+    assert len(plain_llm.prompts) == len(measured_llm.prompts) == _rc().compaction_summariser_parallelism
+

@@ -42,7 +42,7 @@ from protocore.runtime.context.compaction import (
     tier2_has_work,
     tier3_has_work,
 )
-from protocore.runtime.context.ledger import Ledger, is_ledger, ledger_from_history
+from protocore.runtime.context.ledger import Ledger, is_ledger, is_seeded_message, ledger_from_history
 from protocore.runtime.token_counting import LanguageProfile, detect_profile, estimate_tokens
 
 _logger = get_logger(__name__)
@@ -570,6 +570,7 @@ class ContextManager:
         reactive: bool,
         forced: bool,
         label: str,
+        measured_prompt_tokens: int | None = None,
     ) -> CompactionAttempt:
         """One pass of the cascade: mask, summarise, fold, floor — each only while room is still needed.
 
@@ -586,6 +587,15 @@ class ContextManager:
         or at the floor; a summary is an improvement on the floor, never a
         precondition for progress.
 
+        ``measured_prompt_tokens`` is the whole prompt as the caller measured it
+        (the engine anchors it on the provider's count). Where the estimate reads
+        lower and the history holds seeded turns, the pass working through them
+        first counts the difference with the overhead, as part of the prompt it
+        cannot change, so a pass opened on the provider's count frees what the
+        provider's count is over by even when the estimate is under the trigger.
+        A host that seeds nothing, and a pass with the setting off, take no
+        notice of it.
+
         The ledger is rebuilt from the history's own ledger state plus
         everything this pass took out of the window, and put back at the
         boundary between the compacted past and the kept present.
@@ -598,6 +608,12 @@ class ContextManager:
         keep = rc.compaction_force_keep_recent_turns if reactive else None
         compact_seeded_history = reactive
         seeds_first_keep_turns = self._seeds_first_keep_turns(reactive=reactive)
+        if (
+            seeds_first_keep_turns is not None
+            and measured_prompt_tokens is not None
+            and any(is_seeded_message(message) for message in history)
+        ):
+            overhead += max(0, measured_prompt_tokens - (tokens_before + overhead))
         # A pass is opened because the prompt is too large: the gate saw it
         # over the trigger, or the provider refused it. Aiming below the
         # current size by the same ratio as below the trigger means an opened
@@ -611,28 +627,77 @@ class ContextManager:
         # below that fixed part is unreachable, and every tier and the floor
         # then run to exhaustion: the run's own work is drained to the task and
         # the tail although dropping a round or two would have been enough.
-        removable = removable_indices(
-            history,
-            rc,
-            keep_recent_turns=keep,
-            protect_tail_from_index=protect_tail_from_index,
-            compact_seeded_history=compact_seeded_history,
-            seeds_first_keep_turns=seeds_first_keep_turns,
+        #
+        # Working through seeded turns first decides the ORDER in which the
+        # tiers take spans, not how much they take: the target is measured
+        # with every seeded turn counted as fixed, so a pass frees what the
+        # prompt is over by, oldest seeded span first, and stops there. Taking
+        # the seeded turns as removable too would aim at a target far below
+        # the trigger and drain every earlier turn to a digest.
+        def fixed_tokens(open_indices: frozenset[int]) -> int:
+            # The seed's unmasked newest turn is protected seeded history, but
+            # it gives its full-minus-masked size back first
+            # (remask_seeded_turns): that part is not fixed.
+            return overhead + sum(
+                self._token_estimator.estimate_message(message, rc)
+                for idx, message in enumerate(history)
+                if idx not in open_indices
+            ) - sum(
+                remask_surplus_tokens([message], rc)
+                for idx, message in enumerate(history)
+                if idx not in open_indices and is_seeded_full(message)
+            )
+
+        fixed = fixed_tokens(
+            removable_indices(
+                history,
+                rc,
+                keep_recent_turns=keep,
+                protect_tail_from_index=protect_tail_from_index,
+                compact_seeded_history=compact_seeded_history,
+            )
         )
-        # The seed's unmasked newest turn is protected seeded history, but it
-        # gives its full-minus-masked size back first (remask_seeded_turns):
-        # that part is not fixed.
-        fixed = overhead + sum(
-            self._token_estimator.estimate_message(message, rc)
-            for idx, message in enumerate(history)
-            if idx not in removable
-        ) - sum(
-            remask_surplus_tokens([message], rc)
-            for idx, message in enumerate(history)
-            if idx not in removable and is_seeded_full(message)
-        )
+        # Seeded spans a routine pass may take are removable history for the
+        # model-tier test below and for the aim when the fixed part reaches the
+        # trigger, whatever the target counts as fixed. The answers it leaves
+        # as said are part of what it cannot change, but only as many as the
+        # room under the trigger allows, less the margin it aims below it: the
+        # share of the window they may hold is a ceiling, and a prompt whose
+        # overhead and kept tail already fill most of the window has no room
+        # for answers it could not bring the prompt under the trigger with.
+        fixed_reach = fixed
+        answers_budget: int | None = None
+        if seeds_first_keep_turns is not None:
+
+            def reach(answers: int | None) -> int:
+                return fixed_tokens(
+                    removable_indices(
+                        history,
+                        rc,
+                        keep_recent_turns=keep,
+                        protect_tail_from_index=protect_tail_from_index,
+                        seeds_first_keep_turns=seeds_first_keep_turns,
+                        seeded_answers_budget_tokens=answers,
+                    )
+                )
+
+            answers_budget = max(
+                0, trigger - int(trigger * rc.compaction_seeded_target_margin_ratio) - reach(0)
+            )
+            fixed_reach = reach(answers_budget)
         ceiling = min(trigger, tokens_before + overhead)
         target = max(1, fixed + int(max(0, ceiling - fixed) * rc.compaction_target_ratio))
+        if fixed_reach < fixed and fixed >= trigger:
+            # The seeded turns are what keeps the fixed part at the trigger,
+            # and they are taken first: there is no room between the fixed part
+            # and the trigger to aim into, so the pass aims a margin under the
+            # trigger — not at the fixed part, above it, and not at the trigger
+            # itself, which the next iteration would cross again. With room
+            # outside the seeded turns the aim is the one the pass has without
+            # them, whichever of the estimate and the provider's count opened
+            # it: the seeded turns decide what is taken first, not how much.
+            margin = int(trigger * rc.compaction_seeded_target_margin_ratio)
+            target = max(1, fixed_reach, trigger - margin)
         # A fixed part at or over the trigger cannot be brought under it by
         # anything the model tiers do: they only reach the removable history,
         # and the prompt stays over the trigger whatever they write. For the
@@ -640,12 +705,12 @@ class ContextManager:
         # would call it again on the next iteration; the model-free tiers still
         # run. A forced or reactive pass is answering a request that does not
         # fit the window rather than the trigger, and keeps its model tiers.
-        model_tiers = llm_tiers and (forced or reactive or fixed < trigger)
+        model_tiers = llm_tiers and (forced or reactive or fixed_reach < trigger)
         if llm_tiers and not model_tiers:
             _logger.warning(
                 "DIAG compaction.summariser_skipped fixed=%d trigger=%d — the part "
                 "of the prompt a pass cannot change is at or over the trigger",
-                fixed,
+                fixed_reach,
                 trigger,
             )
         attempt = CompactionAttempt(
@@ -717,6 +782,7 @@ class ContextManager:
                     keep_recent_turns=keep,
                     compact_seeded_history=compact_seeded_history,
                     seeds_first_keep_turns=seeds_first_keep_turns,
+                    seeded_answers_budget_tokens=answers_budget,
                     # A forced pass runs when the alternative is the run
                     # ending, so it tries every unit — including the ones the
                     # routine gate has written off.
@@ -767,6 +833,7 @@ class ContextManager:
                     protect_tail_from_index=protect_tail_from_index,
                     compact_seeded_history=compact_seeded_history,
                     seeds_first_keep_turns=seeds_first_keep_turns,
+                    seeded_answers_budget_tokens=answers_budget,
                     ledger=ledger,
                     roles=self._tool_roles,
                     blob_store=self._blob_store,
@@ -781,7 +848,15 @@ class ContextManager:
         )
         attempt.tokens_after = self._token_estimator.estimate_history(history, rc)
         attempt.prompt_after = attempt.tokens_after + overhead
-        if attempt.prompt_after <= target:
+        # A target at or above the trigger (the fixed part holds the prompt
+        # there) is not a result to be glad of: the pass is judged against the
+        # trigger first.
+        if attempt.prompt_after <= trigger and attempt.tokens_after >= attempt.tokens_before:
+            # Nothing was freed (a forced pass whose estimate was under the
+            # trigger and had nothing it was allowed to take): not a result to
+            # be glad of either.
+            attempt.outcome = "unchanged"
+        elif attempt.prompt_after <= min(target, trigger):
             attempt.outcome = "below_target"
         elif attempt.prompt_after <= trigger:
             attempt.outcome = "below_trigger"
@@ -830,12 +905,14 @@ class ContextManager:
         record_request: RequestRecorder | None = None,
         llm_tiers: bool = True,
         overhead_tokens: int = 0,
+        measured_prompt_tokens: int | None = None,
     ) -> CompactionAttempt:
         """A routine pass: the cascade under the routine profile (see :meth:`_run_pass`).
 
         ``llm_tiers=False`` leaves the summariser tiers out — the proactive
         gates do that while they are suspended; masking and the floor still
-        run. ``protect_tail_from_index`` (set only by the per-iteration gate)
+        run. ``measured_prompt_tokens`` is the whole prompt as the gate
+        measured it, see :meth:`_run_pass`. ``protect_tail_from_index`` (set only by the per-iteration gate)
         exempts the current just-executed batch on top of
         ``compaction_keep_recent_turns``.
 
@@ -857,6 +934,7 @@ class ContextManager:
             reactive=False,
             forced=False,
             label="compaction",
+            measured_prompt_tokens=measured_prompt_tokens,
         )
 
     async def force_compaction(
@@ -872,6 +950,7 @@ class ContextManager:
         reactive: bool = False,
         llm_tiers: bool = True,
         overhead_tokens: int = 0,
+        measured_prompt_tokens: int | None = None,
     ) -> CompactionAttempt:
         """An emergency pass: the same cascade, with units the census wrote off retried.
 
@@ -901,6 +980,7 @@ class ContextManager:
             reactive=reactive,
             forced=True,
             label="reactive force_compaction" if reactive else "force_compaction",
+            measured_prompt_tokens=measured_prompt_tokens,
         )
 
 

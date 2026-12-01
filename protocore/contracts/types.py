@@ -616,6 +616,16 @@ the run's own work needs room, that turn gives way first — to exactly the
 bytes the next seed will carry it in, so nothing is lost that the next run
 would have had."""
 
+SESSION_SEED_MASK_METADATA_KEY = "protocore.session_seed_mask"
+"""``ToolResultBlock.metadata`` entry (``True``) on a tool output a session seed
+carried in masked: the block's content is the seed's own wording (what the
+output was, how big, the lines kept from it), written by the seed. Readers that
+must tell that wording from an output's own text — the compaction ledger — read
+a mask in an operator's reply only where this flag is set, and in other seeded
+output wherever the flag is not ``False``: the text is then read by its shape,
+so a seed written before the flag existed is still understood. A result of this
+run's own is never read for a mask: a fetched page can start with the same line."""
+
 
 class RunStatus(StrEnum):
     """Persistent run state. Mirrors PG ``runs.status`` column.
@@ -2042,6 +2052,7 @@ __all__ = [
     "ORIGIN_METADATA_KEY",
     "QUEUED_ITEMS_METADATA_KEY",
     "SESSION_SEED_MASKED_FORM_METADATA_KEY",
+    "SESSION_SEED_MASK_METADATA_KEY",
     "TERMINAL_REFUSAL_NEEDS_WORK_METADATA_KEY",
     "TERMINAL_TOOL_METADATA_KEY",
     "TERMINAL_TOOL_STATUS_COMPLETED",

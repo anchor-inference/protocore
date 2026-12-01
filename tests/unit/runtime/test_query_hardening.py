@@ -1277,11 +1277,14 @@ async def test_proactive_force_compaction_with_the_default_takes_earlier_turns_a
         llm.queue_response(text="condensed earlier answer")
     manager = ContextManager(rc=rc, blob_store=in_memory_runtime["blobs"], compaction_llm=llm)
 
+    # The request is just over the trigger (a large tool surface carries the rest): a
+    # pass owed nothing would, with seeded turns counted as fixed, take nothing.
     attempt = await manager.force_compaction(
         history=history,
         compaction_state=CompactionState(),
         tenant_id="tenant",
         model_name="model",
+        overhead_tokens=34_500,
     )
 
     assert len(llm.calls) >= 1

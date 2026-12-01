@@ -770,7 +770,15 @@ class LoopConstants(BaseModel):
             "the seed tag, so it is still left out when the run is persisted. "
             "The task, the ledger, reference blocks, the kept tail and the "
             "batch of results the model has not read yet stay protected "
-            "either way. A seeded operator question is the operator's wording "
+            "either way, and so do the newest seeded turns' final answers (the "
+            "last text-only assistant message before the next user message), up "
+            "to compaction_seeded_answers_protected_share of the window: a "
+            "routine pass neither summarises them nor replaces them with a "
+            "floor digest. This decides the order, not the depth: the pass aims "
+            "where it would with every seeded turn counted as part of what it "
+            "cannot change, and stops once the prompt is there, so a pass that "
+            "one seeded turn satisfies leaves the later ones. A seeded "
+            "operator question is the operator's wording "
             "like any other: summarising leaves it whole, and whatever takes it "
             "first — the fold, the floor, or the recovery after a provider "
             "rejection, whatever this setting says — copies it into the "
@@ -800,6 +808,42 @@ class LoopConstants(BaseModel):
             "re-masking of its newest turn are not limited by this. Has no "
             "effect on the recovery after a provider rejection, which may "
             "compact any seeded turn."
+        ),
+    )
+    compaction_seeded_answers_protected_share: float = Field(
+        default=0.25,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "How much of the model context window the final answers of seeded "
+            "turns may hold, newest first, while a routine pass leaves them as "
+            "they were said (compaction_seeded_turns_first_enabled). An answer "
+            "is what a follow-up refers to, and already the short form of its "
+            "turn; but answers kept without a bound can hold the prompt over "
+            "the trigger by themselves, and then the pass cannot reach its "
+            "target without taking this run's own work. The share is a "
+            "ceiling: a pass also keeps them only as far as the room under "
+            "the trigger (less compaction_seeded_target_margin_ratio of it) "
+            "that the overhead, the kept tail and the rest it cannot change "
+            "leave, so a large overhead protects fewer answers, or none. "
+            "Answers past the bound, older ones first, are open to "
+            "summarising and the floor like any other seeded span. 0 "
+            "protects none (apart from the "
+            "newest compaction_seed_min_keep_turns turns, which are kept whole "
+            "anyway); 1 protects every answer."
+        ),
+    )
+    compaction_seeded_target_margin_ratio: float = Field(
+        default=0.05,
+        ge=0.0,
+        lt=1.0,
+        description=(
+            "When a routine pass is held at the trigger by seeded turns it may "
+            "take (the part of the prompt it counts as fixed reaches the "
+            "trigger only with them), it aims this fraction of the trigger "
+            "below the trigger, not at it: a pass that ends exactly at the "
+            "trigger is followed by another on the next iteration. 0 aims at "
+            "the trigger."
         ),
     )
     compaction_tracked_tool_names: tuple[str, ...] = Field(
@@ -1048,6 +1092,27 @@ class LoopConstants(BaseModel):
             "session cannot push them out of the ledger. A share too small for "
             "the heading and the line, or 0, leaves earlier runs' questions out "
             "of the ledger (they stay in the transcript and the seed's summary)."
+        ),
+    )
+    compaction_ledger_seeded_quote_min_tokens: int = Field(
+        default=1000,
+        ge=0,
+        description=(
+            "The least that the ceiling of the compaction ledger's section for "
+            "the operator's words from earlier runs of the session may allow "
+            "for the quotes themselves, in tokens, on top of the section's "
+            "heading and its omission line. The ceiling is "
+            "compaction_ledger_seeded_quote_share of the ledger's budget, and "
+            "in a small ledger that is less than one ordinary question (a "
+            "quarter of 1,000 tokens): the question is then named in the "
+            "omission line and never shown, however much room is free. The "
+            "ceiling becomes the larger of the two, so a question of up to "
+            "about this size fits whole when the room is free. It reserves "
+            "nothing: the quotes still get only what this run's own quotes, "
+            "identifiers, files, tasks and failures leave unused, and a "
+            "question longer than the room the ledger has left is cut, with "
+            "the cut marked. 0 leaves the ceiling at the share; a share of 0 "
+            "still leaves earlier runs' questions out of the ledger."
         ),
     )
     compaction_placeholder_preview_chars: int = Field(

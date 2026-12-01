@@ -6,6 +6,70 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+## [2.0.0b6] - 2026-12-01
+
+### Fixed
+
+- **A routine pass that works through seeded turns first no longer drains every
+  earlier turn.** `compaction_seeded_turns_first_enabled` decides the order in
+  which the tiers take spans, not how much they take: the pass aims where it
+  would with the seeded turns counted as part of what it cannot change,
+  whichever of the estimate and the provider's count opened it, takes seeded
+  spans oldest first, and stops as soon as the prompt is at its aim. A pass that
+  one seeded turn satisfies leaves the later ones. Where the seeded turns are
+  what holds the unchangeable part at the trigger, there is no room outside them
+  and the pass aims `compaction_seeded_target_margin_ratio` (new, default 0.05)
+  of the trigger below it, so that it is not followed by another on the next
+  iteration. The summariser is no longer skipped for want of room while seeded
+  turns are open to it. A batch of summaries holds no more spans than what is
+  still owed needs, each counted at what its summary is expected to free —
+  seeded spans and, where a seed carried history in, this run's own alike, so a
+  pass a few hundred tokens short does not send a whole batch of this run's
+  results to be summarised. A routine or forced pass is now given the prompt the
+  engine measured (anchored on the provider's count); where the estimate reads
+  lower and the history holds seeded turns, the difference counts with the
+  overhead as part of what the pass cannot change, so a pass opened on the
+  provider's count frees what that count is over by even when the estimate is
+  under the trigger and only seeded turns can be taken
+  (`ContextManager.run_compaction` and `force_compaction` take
+  `measured_prompt_tokens`). A routine pass leaves the newest seeded turns'
+  final answers (the last text-only assistant message before the next user
+  message) as they were said — not summarised, and never replaced by a floor
+  digest — up to `compaction_seeded_answers_protected_share` (new, default 0.25)
+  of the window and never more than the room left under the trigger, less the
+  margin, once the overhead and the rest the pass cannot change are counted, so
+  a large overhead protects fewer answers instead of holding the prompt over the
+  trigger; older answers are open like any other seeded span. Recovery after a
+  provider rejection still takes any seeded span. A pass that ends above the
+  trigger is no longer reported as `below_target`, and one that freed nothing is
+  reported as `unchanged`. With the setting off, a routine pass takes the same
+  history as before.
+- **The session seed's own masks are no longer recorded in the ledger.** The
+  line `[Output of … from an earlier turn, N characters, not in this context.]`
+  that stands for a masked tool output was read as a result, and its sizes and
+  numbers became identifiers (and, on an error output, a failure). The seed
+  now marks the output blocks it masks (`SESSION_SEED_MASK_METADATA_KEY`), and
+  the ledger reads a mask only in a seeded output — an output of this run, or
+  an operator's reply the seed did not mark, that begins with the same line is
+  read as what it is — recording what the mask kept of the output itself,
+  behind this run's values; an earlier run's failure is recorded from the first
+  of those lines. An operator's reply the seed masked is quoted as the head the
+  mask kept, ending with a line that says how long the reply was and that the
+  rest is not kept, not as the mask's own wording. The mask is written and
+  parsed by one set of functions in `protocore.runtime.wire_format`. These
+  ledger changes apply with `compaction_seeded_turns_first_enabled` off as well.
+- **A longer earlier question can be shown in a small ledger.** The section
+  for the operator's words from earlier runs was capped at a quarter of the
+  ledger's budget, less than one ordinary question when the budget is its
+  1,000-token floor, so such a question was only ever named as omitted. The
+  new `compaction_ledger_seeded_quote_min_tokens` (default 1,000) sets the
+  least the section's ceiling allows for the quotes themselves, on top of its
+  heading and omission line. It raises a cap; it reserves nothing, so this
+  run's values still come first, and a question longer than the room the
+  ledger has left is still cut, with the cut marked. 0 leaves the ceiling at
+  the share. This applies with `compaction_seeded_turns_first_enabled` off as
+  well.
+
 ## [2.0.0b5] - 2026-12-01
 
 ### Fixed

@@ -25,7 +25,9 @@ import pytest
 from protocore.contracts.runtime_constants import LoopConstants
 from protocore.contracts.tool_roles import ToolRole, ToolRoleMap
 from protocore.contracts.types import (
+    OPERATOR_WORDS_METADATA_KEY,
     SESSION_HISTORY_SEED_METADATA_KEY,
+    SESSION_SEED_MASK_METADATA_KEY,
     Message,
     MessageRole,
     TextBlock,
@@ -119,7 +121,7 @@ def test_the_state_bounds_earlier_runs_quotes_and_counts_the_ones_it_dropped() -
 
 
 def test_earlier_runs_quotes_in_their_own_section_cannot_take_more_than_their_share() -> None:
-    rc = _rc()
+    rc = _rc(compaction_ledger_seeded_quote_min_tokens=0)
     ledger = Ledger()
     question = "an earlier question " + "with many words of detail. " * 60
     for n in range(10):
@@ -533,3 +535,332 @@ def test_chained_saved_ledgers_do_not_double_count_what_they_dropped() -> None:
     assert read.seeded_dropped == 33
     assert read.operator_dropped == 0
     assert read.compacted_messages == second.compacted_messages
+
+
+# --- the seed's own masks are not values ------------------------------------
+
+
+def _masked_seed_turn(rc: LoopConstants, *, error: bool = False) -> list[Message]:
+    """An earlier turn as the session seed carries it: its long tool output replaced by a mask."""
+    from protocore.runtime.context.session_seed import default_masking_rule, mask_turn
+
+    body = "Cite: record r-17 https://example.org/r-17\n" + "plain filler line of the original output. " * 400
+    turn = [
+        Message(role=MessageRole.user, content_blocks=[TextBlock(text="look it up")]),
+        Message(
+            role=MessageRole.assistant,
+            content_blocks=[ToolUseBlock(tool_call_id="m1", name="LookupTool", arguments_json="{}")],
+        ),
+        Message(
+            role=MessageRole.tool,
+            content_blocks=[ToolResultBlock(tool_call_id="m1", content=body, is_error=error)],
+        ),
+        Message(role=MessageRole.assistant, content_blocks=[TextBlock(text="done")]),
+    ]
+    masked = mask_turn(turn, rc, default_masking_rule(rc))
+    return [message.model_copy(update={"metadata": dict(_SEED)}) for message in masked]
+
+
+def test_a_seed_mask_is_what_the_seed_writes_and_the_ledger_reads_it_as_one() -> None:
+    from protocore.runtime.wire_format import parse_seed_mask
+
+    masked = _masked_seed_turn(_rc())
+    block = masked[2].content_blocks[0]
+    assert isinstance(block, ToolResultBlock) and block.content.startswith("[Output of LookupTool from an earlier turn,")
+    assert block.metadata[SESSION_SEED_MASK_METADATA_KEY] is True
+    mask = parse_seed_mask(block.content)
+    assert mask is not None and not mask.reported_error
+    assert not any("from an earlier turn" in line or "characters:" in line for line in mask.lines)
+    assert "Cite: record r-17 https://example.org/r-17" in mask.lines
+    assert parse_seed_mask("an ordinary output") is None
+    assert parse_seed_mask("see [Output of X from an earlier turn, 5 characters, not in this context.]") is None
+    flagged = _masked_seed_turn(_rc(), error=True)[2].content_blocks[0]
+    assert isinstance(flagged, ToolResultBlock)
+    errored = parse_seed_mask(flagged.content)
+    assert errored is not None and errored.reported_error
+
+
+def test_a_result_the_seed_left_whole_carries_no_mask_flag() -> None:
+    from protocore.runtime.context.session_seed import default_masking_rule, mask_turn
+
+    turn = [
+        Message(role=MessageRole.assistant, content_blocks=[ToolUseBlock(tool_call_id="s", name="T", arguments_json="{}")]),
+        Message(role=MessageRole.tool, content_blocks=[ToolResultBlock(tool_call_id="s", content="short")]),
+    ]
+    block = mask_turn(turn, _rc(), default_masking_rule(_rc()))[1].content_blocks[0]
+    assert isinstance(block, ToolResultBlock) and block.content == "short"
+    assert SESSION_SEED_MASK_METADATA_KEY not in block.metadata
+
+
+@pytest.mark.parametrize("error", [False, True])
+def test_the_ledger_never_records_a_seed_mask_as_an_identifier(error: bool) -> None:
+    ledger = Ledger()
+    _absorb(ledger, *_masked_seed_turn(_rc(), error=error))
+
+    body = ledger.render(_rc())
+
+    assert "from an earlier turn" not in body
+    assert "not in this context" not in body
+    # What the mask kept of the output itself is still read, behind this run's values.
+    assert "https://example.org/r-17" in body
+
+
+def test_an_earlier_runs_failure_is_recorded_from_the_line_its_mask_kept() -> None:
+    ledger = Ledger()
+    _absorb(ledger, *_masked_seed_turn(_rc(), error=True))
+
+    assert ledger.errors == ["LookupTool: Cite: record r-17 https://example.org/r-17"]
+    assert ledger.errors_seeded == 1
+
+    quiet = Ledger()
+    mask = "[Output of Quiet from an earlier turn, 9000 characters, not in this context; it reported an error.]"
+    _absorb(
+        quiet,
+        Message(
+            role=MessageRole.tool,
+            content_blocks=[ToolResultBlock(tool_call_id="q", content=mask, is_error=True)],
+            metadata=dict(_SEED),
+        ),
+    )
+    assert quiet.errors == []  # nothing was kept: the mask's own wording is no failure to quote
+
+
+_MASK_SHAPED = "[Output of fetch from an earlier turn, 123 characters, not in this context.]\n"
+
+
+def _result_message(block: ToolResultBlock, *, seeded: bool) -> Message:
+    return Message(
+        role=MessageRole.tool, content_blocks=[block], metadata=dict(_SEED) if seeded else {}
+    )
+
+
+def test_an_output_of_this_run_that_begins_like_a_mask_is_read_as_the_output_it_is() -> None:
+    ledger = Ledger()
+    _absorb(
+        ledger,
+        _result_message(
+            ToolResultBlock(
+                tool_call_id="own",
+                content=_MASK_SHAPED + "Error: ECONNREFUSED 10.0.0.1:5432\nsee https://own.example/page",
+                is_error=True,
+            ),
+            seeded=False,
+        ),
+    )
+
+    assert ledger.errors and "from an earlier turn" in ledger.errors[0]
+    assert "https://own.example/page" in ledger.render(_rc())
+
+
+def test_the_operators_reply_that_begins_like_a_mask_is_quoted_whole() -> None:
+    reply = _MASK_SHAPED + "Please use the replica at db-2 for this."
+    for seeded in (False, True):
+        ledger = Ledger()
+        _absorb(
+            ledger,
+            _result_message(
+                ToolResultBlock(
+                    tool_call_id="ask", content=reply, metadata={OPERATOR_WORDS_METADATA_KEY: True}
+                ),
+                seeded=seeded,
+            ),
+        )
+        assert [quote.text for quote in ledger.operator] == [reply]
+
+
+def test_a_long_operator_reply_the_seed_masked_is_quoted_as_its_head_with_the_cut_marked() -> None:
+    from protocore.runtime.context.session_seed import default_masking_rule, mask_turn
+
+    reply = "Use the replica at db-2, and not the primary.\n" + "More background the operator typed out. " * 300
+    turn = [
+        Message(role=MessageRole.user, content_blocks=[TextBlock(text="which database?")]),
+        Message(
+            role=MessageRole.assistant,
+            content_blocks=[ToolUseBlock(tool_call_id="ask1", name="AskUser", arguments_json="{}")],
+        ),
+        Message(
+            role=MessageRole.tool,
+            content_blocks=[
+                ToolResultBlock(tool_call_id="ask1", content=reply, metadata={OPERATOR_WORDS_METADATA_KEY: True})
+            ],
+        ),
+        Message(role=MessageRole.assistant, content_blocks=[TextBlock(text="understood")]),
+    ]
+    masked = mask_turn(turn, _rc(), default_masking_rule(_rc()))
+    block = masked[2].content_blocks[0]
+    assert isinstance(block, ToolResultBlock) and "from an earlier turn" in block.content, "the seed did not mask it"
+    ledger = Ledger()
+    _absorb(ledger, *(m.model_copy(update={"metadata": dict(_SEED)}) for m in masked))
+
+    (quote,) = (q for q in ledger.operator if q.label)
+    assert quote.seeded and quote.label == "reply to AskUser"
+    assert quote.text.startswith("Use the replica at db-2, and not the primary.")
+    assert "from an earlier turn" not in quote.text and "It began with" not in quote.text
+    assert quote.text.endswith(f"[cut here: the reply was {len(reply)} characters long, and only the part above is kept]")
+    assert "db-2" in ledger.render(_rc())
+
+
+def test_an_operator_reply_the_seed_left_whole_is_quoted_whole() -> None:
+    ledger = Ledger()
+    reply = "Use the replica at db-2."
+    _absorb(
+        ledger,
+        _result_message(
+            ToolResultBlock(tool_call_id="ask", content=reply, metadata={OPERATOR_WORDS_METADATA_KEY: True}),
+            seeded=True,
+        ),
+    )
+    assert [quote.text for quote in ledger.operator] == [reply]
+
+
+def test_a_seeded_output_written_before_the_mark_is_still_read_by_its_shape() -> None:
+    ledger = Ledger()
+    unmarked = [
+        message.model_copy(
+            update={
+                "content_blocks": [
+                    block.model_copy(update={"metadata": {}}) if isinstance(block, ToolResultBlock) else block
+                    for block in message.content_blocks
+                ]
+            }
+        )
+        for message in _masked_seed_turn(_rc())
+    ]
+    _absorb(ledger, *unmarked)
+    assert "from an earlier turn" not in ledger.render(_rc())
+
+
+def test_a_mask_with_nothing_kept_adds_nothing_to_the_ledger() -> None:
+    ledger = Ledger()
+    mask = "[Output of Quiet from an earlier turn, 9000 characters, not in this context.]"
+    _absorb(
+        ledger,
+        Message(
+            role=MessageRole.tool,
+            content_blocks=[ToolResultBlock(tool_call_id="q", content=mask)],
+            metadata=dict(_SEED),
+        ),
+    )
+    assert dict(ledger.identifiers) == {} and ledger.errors == []
+
+
+def test_a_run_that_compacts_masked_seeded_turns_has_no_mask_text_in_its_ledger() -> None:
+    ledger = Ledger()
+    for _ in range(3):
+        _absorb(ledger, *_masked_seed_turn(_rc()))
+    assert "Output of" not in ledger.render(_rc())
+
+
+# --- a floor in tokens for earlier runs' questions --------------------------
+
+
+def test_the_floor_defaults_to_the_ledgers_own_minimum_and_may_be_zero() -> None:
+    from pydantic import ValidationError
+
+    assert LoopConstants().compaction_ledger_seeded_quote_min_tokens == 1_000
+    assert LoopConstants(compaction_ledger_seeded_quote_min_tokens=0).compaction_ledger_seeded_quote_min_tokens == 0
+    with pytest.raises(ValidationError):
+        LoopConstants(compaction_ledger_seeded_quote_min_tokens=-1)
+
+
+def _earlier_question() -> str:
+    return ("EARLIER-QUESTION " + "which journals carry the 2019 issues of the regional review, and who edits them? " * 18).strip()
+
+
+def test_an_earlier_question_of_fifteen_hundred_characters_fits_the_default_ledger() -> None:
+    question = _earlier_question()
+    assert 1_400 < len(question) < 1_800
+    rc = LoopConstants(model_context_window=49_152)
+    assert Ledger().budget(rc) == 1_000
+    ledger = Ledger()
+    _absorb(ledger, _user(question, seeded=True), _user("THIS-RUN steer: use the replica", seeded=False))
+
+    body = ledger.render(rc)
+
+    assert question in body
+    assert "omitted for room" not in body
+
+
+def test_a_cyrillic_question_of_a_thousand_two_hundred_characters_fits_the_default_ledger() -> None:
+    question = ("ПРОШЛЫЙ-ВОПРОС " + "какие выпуски журнала вышли в прошлом году и кто их редактировал? " * 18).strip()
+    assert 1_100 < len(question) < 1_400
+    rc = LoopConstants(model_context_window=49_152)
+    ledger = Ledger()
+    _absorb(ledger, _user(question, seeded=True))
+
+    assert question in ledger.render(rc)
+
+
+def test_a_cyrillic_question_of_twenty_four_hundred_characters_fits_the_default_ledger() -> None:
+    """About 890 tokens: more than a floor of 600 would let through, within the ledger's 1,000."""
+    question = ("ПРОШЛЫЙ-ВОПРОС " + "какие выпуски журнала вышли в прошлом году и кто их редактировал? " * 36).strip()
+    assert 2_300 < len(question) < 2_500
+    assert question not in _render_earlier(question, LoopConstants(model_context_window=49_152, compaction_ledger_seeded_quote_min_tokens=600))
+    rc = LoopConstants(model_context_window=49_152)
+    ledger = Ledger()
+    _absorb(ledger, _user(question, seeded=True))
+
+    body = ledger.render(rc)
+
+    assert question in body
+    assert "omitted for room" not in body
+
+
+def _render_earlier(question: str, rc: LoopConstants) -> str:
+    ledger = Ledger()
+    _absorb(ledger, _user(question, seeded=True))
+    return ledger.render(rc)
+
+
+def test_a_question_longer_than_the_ledgers_room_is_cut_and_the_cut_is_marked() -> None:
+    question = ("ДЛИННЫЙ-ВОПРОС " + "какие выпуски журнала вышли в прошлом году и кто их редактировал? " * 60).strip()
+    rc = LoopConstants(model_context_window=49_152)
+    ledger = Ledger()
+    _absorb(ledger, _user(question, seeded=True))
+
+    body = ledger.render(rc)
+
+    assert question not in body
+    assert "more characters" in body
+
+
+def test_without_the_floor_the_same_question_is_named_and_not_shown() -> None:
+    rc = LoopConstants(model_context_window=49_152, compaction_ledger_seeded_quote_min_tokens=0)
+    ledger = Ledger()
+    _absorb(ledger, _user(_earlier_question(), seeded=True))
+
+    body = ledger.render(rc)
+
+    assert _earlier_question() not in body
+
+
+def test_the_floor_does_not_reserve_room_this_runs_values_need() -> None:
+    rc = LoopConstants(model_context_window=49_152)
+    ledger = Ledger()
+    _absorb(ledger, _user(_earlier_question(), seeded=True))
+    own = [
+        Message(
+            role=MessageRole.tool,
+            content_blocks=[
+                ToolResultBlock(
+                    tool_call_id=f"c{n}",
+                    content=f"result id 00000000-0000-0000-0000-{n:012d} at https://own.example/item/{n}\nplain line",
+                )
+            ],
+        )
+        for n in range(30)
+    ]
+    _absorb(ledger, *own)
+
+    body = ledger.render(rc)
+
+    for n in range(30):
+        assert f"https://own.example/item/{n}" in body
+    assert estimate_tokens(body, rc) <= ledger.budget(rc) + 8
+
+
+def test_a_share_of_zero_still_leaves_earlier_questions_out_whatever_the_floor() -> None:
+    ledger = Ledger()
+    _absorb(ledger, _user("EARLIER question", seeded=True), _user("THIS RUN steer", seeded=False))
+    body = ledger.render(LoopConstants(model_context_window=49_152, compaction_ledger_seeded_quote_share=0.0))
+    assert "EARLIER question" not in body and "THIS RUN steer" in body
