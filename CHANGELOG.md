@@ -6,6 +6,39 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **A seeded answer whose question an earlier pass removed is still an answer.**
+  A routine pass that works through seeded turns first leaves the newest seeded
+  turns' final answers as they were said. Which message is an answer was decided
+  by its neighbour (the next message had to be an operator message), so once a
+  floor pass removed the operator messages, two answers stood side by side and
+  the older was read as narration and left open to a summary whatever room the
+  prompt had. The seed now marks each text-only assistant message it carries
+  (`SESSION_SEED_ANSWER_METADATA_KEY`): `true` on an answer, an assistant
+  message with text and no tool call that no tool call or result follows before
+  the next user message, and `false` on narration, which is the text before a
+  tool round, each of two text-only messages in a row before one, and the text
+  of a turn that ended in a tool round. Two answers that a stored compaction
+  record or nudge joined into one turn are both marked `true`. The pass reads
+  the mark in a seeded turn where any message carries one and the neighbour in
+  a turn that has none, as before: a history a host seeded itself, which has no
+  marks, is still read by structure. Two limits come with reading a turn as a
+  unit: a nudge or recovery message stored between narration and its tool call
+  ends the look ahead, so that text is marked an answer (as the structural rule
+  also reads it), and where a host's own seeded turn is joined to a marked one
+  by a stored compaction record in place of a seeded question, the marks decide
+  for both and the host's answer in it is not kept; the seed itself never
+  produces that mix. The seed writes the mark whatever
+  `compaction_seeded_turns_first_enabled` says; it is message metadata, which
+  providers are not sent, and nothing reads it with the setting off.
+- **An answer that does not fit no longer ends the list of protected answers.**
+  The newest answers are still tried first, but one that does not fit in the room
+  left is passed over and the older, smaller ones are tried in turn, so a small
+  answer is not summarised behind a large one that was never going to be kept.
+  With `compaction_seeded_turns_first_enabled` off, and in a history without
+  seeded turns, a compaction pass takes the same history as before.
+
 ## [2.0.0b6] - 2026-12-01
 
 ### Fixed

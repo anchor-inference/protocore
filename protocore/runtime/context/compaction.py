@@ -60,6 +60,7 @@ from protocore.contracts.types import (
     COMPACTION_SUMMARY_METADATA_KEY,
     OPERATOR_WORDS_METADATA_KEY,
     SESSION_HISTORY_SEED_METADATA_KEY,
+    SESSION_SEED_ANSWER_METADATA_KEY,
     SESSION_SEED_MASKED_FORM_METADATA_KEY,
     SYNTHETIC_RECOVERY_METADATA_KEY,
     CompactionSourceRef,
@@ -1412,6 +1413,15 @@ def _seed_protected_indices(
     return frozenset(idx for idx in seeds if idx >= first_kept)
 
 
+def is_text_only_assistant(message: Message) -> bool:
+    """Whether ``message`` is an assistant message with text and no tool call."""
+    return (
+        message.role is MessageRole.assistant
+        and not any(isinstance(block, ToolUseBlock) for block in message.content_blocks)
+        and any(isinstance(block, TextBlock) and block.text.strip() for block in message.content_blocks)
+    )
+
+
 def _seeded_answer_indices(
     history: list[Message],
     rc: LoopConstants,
@@ -1421,16 +1431,28 @@ def _seeded_answer_indices(
 ) -> frozenset[int]:
     """The seeded assistant answers a routine pass leaves as they were said.
 
-    An answer is the last text-only assistant message of a run of seeded
-    messages, before the next user message or the end of the seeded history; a
-    turn's earlier text-only messages (narration before a tool call) are not
-    answers. The newest answers are kept, up to
+    An answer is a seeded assistant message with text and no tool call that
+    closes its turn. The seed marks each text-only assistant message of a turn
+    it carries, ``True`` on an answer and ``False`` on narration
+    (:data:`SESSION_SEED_ANSWER_METADATA_KEY`), and in a seeded turn where any
+    such message carries the mark the mark decides, whatever stands next to a
+    message: an earlier pass may have removed the operator messages, and two
+    answers side by side are two answers, while the narration of a turn that
+    ended in a tool round stays open to the pass. A seeded turn with no mark (a
+    host that seeds its own history) is read by structure: a text-only seeded
+    assistant message is an answer when the next message is a user message, is
+    not seeded, or does not exist; one that another seeded message follows is
+    narration. A turn runs from a seeded operator message to the next one; a
+    compaction record in its place does not start a new turn, so where a
+    host's own turn is joined to a marked one the mark decides for both, and an
+    answer of the host's in it is not kept. The newest answers are kept, up to
     ``compaction_seeded_answers_protected_share`` of the window in all, and no
     more than ``budget_tokens`` when the pass gives one (the room the prompt has
     under its trigger beyond what it cannot change: see the manager): answers
     kept without a bound can hold the prompt over the trigger by themselves,
-    leaving the pass nothing but this run's own work to take. The first answer
-    that does not fit ends the list, so what is kept is a newest run of them.
+    leaving the pass nothing but this run's own work to take. An answer that
+    does not fit is left open and the older ones are tried in turn, so a small
+    older answer is kept behind a large one; the newest are still tried first.
     The answers of the newest ``keep_turns`` seeded turns are kept whole anyway
     (:func:`_seed_protected_indices`), and so take nothing from the bound.
     """
@@ -1440,15 +1462,25 @@ def _seeded_answer_indices(
         if keep_turns is not None
         else frozenset()
     )
+    turn_of: list[int] = []
+    turn = 0
+    for idx, message in enumerate(history):
+        if idx not in seeds or _is_seeded_turn_start(message):
+            turn += 1
+        turn_of.append(turn)
+    flagged_turns = {
+        turn_of[idx]
+        for idx in seeds
+        if is_text_only_assistant(history[idx])
+        and isinstance(history[idx].metadata.get(SESSION_SEED_ANSWER_METADATA_KEY), bool)
+    }
     answers: list[int] = []
     for idx, message in enumerate(history):
-        if (
-            message.role is not MessageRole.assistant
-            or idx not in seeds
-            or idx in kept_whole
-            or any(isinstance(block, ToolUseBlock) for block in message.content_blocks)
-            or not any(isinstance(block, TextBlock) and block.text.strip() for block in message.content_blocks)
-        ):
+        if idx not in seeds or idx in kept_whole or not is_text_only_assistant(message):
+            continue
+        if turn_of[idx] in flagged_turns:
+            if message.metadata.get(SESSION_SEED_ANSWER_METADATA_KEY) is True:
+                answers.append(idx)
             continue
         following = history[idx + 1] if idx + 1 < len(history) else None
         if following is None or following.role is MessageRole.user or idx + 1 not in seeds:
@@ -1458,9 +1490,10 @@ def _seeded_answer_indices(
         budget = min(budget, budget_tokens)
     kept: set[int] = set()
     for idx in reversed(answers):
-        budget -= estimate_message_tokens(history[idx], rc)
-        if budget < 0:
-            break
+        cost = estimate_message_tokens(history[idx], rc)
+        if cost > budget:
+            continue
+        budget -= cost
         kept.add(idx)
     return frozenset(kept)
 

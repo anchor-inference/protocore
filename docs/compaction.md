@@ -315,15 +315,36 @@ passes the prompt it measured (the engine anchors it on the provider's count)
 and the estimate reads lower, in a history that holds seeded turns the
 difference counts with the overhead as part of what the pass cannot change, so a
 pass opened on the provider's count frees what that count is over by even where
-only seeded turns are removable. The final answer of a seeded turn, the last
-text-only assistant message before the next user message, is left as it was said
+only seeded turns are removable. The final answer of a seeded turn, an assistant
+message with text and no tool call that closes the turn, is left as it was said
 by a routine pass — neither summarised nor replaced by a floor digest — for the
 newest answers, up to `compaction_seeded_answers_protected_share` of the window
 (a quarter by default) and never more than the room that is left under the
 trigger, less the margin, once the overhead, the kept tail and what else the
 pass cannot change are counted. A prompt that is already close to the trigger
 without them therefore protects fewer answers, or none: the share is a ceiling,
-not a guarantee. Older answers are open like any other seeded span. Without the
+not a guarantee. The newest answers are tried first; one that does not fit in
+what is left is open and the pass goes on to the older ones, so a small older
+answer is kept behind a large one. Older answers that are not kept are open like
+any other seeded span. The seed marks each text-only assistant message it
+carries (`SESSION_SEED_ANSWER_METADATA_KEY`): `true` on an answer, an assistant
+message with text that no tool call or result follows before the next user
+message, and `false` on narration, the text before a tool round and the text of
+a turn that ended in one. Two text-only messages in a row before a call are both
+narration, and two answers that a stored compaction record or nudge joined into
+one turn are both answers. In a seeded turn where any message carries the mark
+the mark decides, so an answer whose operator question an earlier pass removed
+is still an answer and the narration of an unanswered turn is open. A seeded
+turn without a mark (a host that seeds its own history) is read by structure: a
+text-only seeded assistant message is an answer when a user message, an unseeded
+message or nothing follows it, and narration when another seeded message does.
+Two limits follow from reading a turn as a unit. A nudge or recovery message
+that the host stored between narration and its tool call ends the seed's look
+ahead, so that text is marked an answer (the structural rule reads it the same
+way). And a compaction record that stands in the place of a seeded question
+joins the turns around it, so where a host's own seeded turn is joined to a
+marked one the marks decide for both and the host's answer in it is not kept;
+the seed itself never produces that mix. Without the
 setting a routine pass leaves seeded turns to masking and to the seed's own
 re-masking of its newest turn, and only reactive recovery may compact them. The
 setting decides only that order: the ledger tells an earlier run's content from
@@ -716,7 +737,7 @@ nothing or keep nothing; point the same code at a real provider to measure it.
 | `compaction_force_keep_recent_turns` | 1 | the same after a provider refusal |
 | `compaction_seeded_turns_first_enabled` | true | a routine pass summarises, folds and removes seeded turns before this run's own spans |
 | `compaction_seed_min_keep_turns` | 1 | newest seeded turns a routine pass leaves whole; 0 lets it take every one |
-| `compaction_seeded_answers_protected_share` | 0.25 | share of the window the newest seeded answers may hold while a routine pass leaves them as said, and never more than the room under the trigger (less the margin) the rest of the prompt leaves; older ones are open; 0 protects none, 1 every one |
+| `compaction_seeded_answers_protected_share` | 0.25 | share of the window the newest seeded answers may hold while a routine pass leaves them as said, and never more than the room under the trigger (less the margin) the rest of the prompt leaves; an answer that does not fit is open and the older ones are still tried; 0 protects none, 1 every one |
 | `compaction_seeded_target_margin_ratio` | 0.05 | when seeded turns hold the unchangeable part at the trigger, how far under the trigger (as a fraction of it) a routine pass aims; 0 aims at the trigger |
 | `tool_result_truncation_ratio` | 0.10 | the most one tool result may take: a larger fresh result is cut to its head where it enters (the whole value stored, its reference named), and an older output this size is masked whatever its age |
 | `tool_result_entry_cap_tail_share` | 0.0 | the share of a fresh result cut where it enters that comes from the end of the output; the omitted middle is marked between head and tail. 0 keeps the head only; 0.25 keeps the last lines, where a failed build says why |

@@ -33,6 +33,7 @@ from protocore.contracts.runtime_constants import LoopConstants
 from protocore.contracts.types import (
     COMPACTION_SUMMARY_METADATA_KEY,
     SESSION_HISTORY_SEED_METADATA_KEY,
+    SESSION_SEED_ANSWER_METADATA_KEY,
     Message,
     MessageRole,
     TextBlock,
@@ -1344,6 +1345,148 @@ def test_the_answers_kept_are_bounded_by_the_room_a_pass_gives_them() -> None:
     assert _seeded_answer_indices(history, rc, budget_tokens=7_000) == frozenset(answers[2:])
     # The room never raises the share's own ceiling.
     assert _seeded_answer_indices(history, rc, budget_tokens=10**9) == frozenset(answers)
+
+
+def _flagged(message: Message) -> Message:
+    return message.model_copy(update={"metadata": {**message.metadata, SESSION_SEED_ANSWER_METADATA_KEY: True}})
+
+
+def _marked(message: Message, value: bool) -> Message:
+    return message.model_copy(update={"metadata": {**message.metadata, SESSION_SEED_ANSWER_METADATA_KEY: value}})
+
+
+def _answer_rows(history: list[Message]) -> list[int]:
+    return [i for i, m in enumerate(history) if m.role is MessageRole.assistant and "ANSWER-" in m.text]
+
+
+@pytest.mark.parametrize("flagged", [False, True])
+def test_an_answer_whose_question_was_removed_is_still_an_answer(flagged: bool) -> None:
+    """Two answers side by side, after a floor pass took the operator messages between them."""
+    rc = LoopConstants(model_context_window=49_152, compaction_keep_recent_turns=2)
+    history = _answer_turns(rc, turns=3, answer_tokens=1_000)
+    answers = _answer_rows(history)
+    if flagged:
+        history = [_flagged(m) if i in answers else m for i, m in enumerate(history)]
+    assert _seeded_answer_indices(history, rc, keep_turns=1) == frozenset(answers[:2])
+
+    # The questions and the tool rounds of the first two turns are gone.
+    thinned = [history[answers[0]], history[answers[1]], *history[answers[1] + 1 :]]
+    assert _answer_rows(thinned) == [0, 1, 5]
+    if flagged:
+        assert _seeded_answer_indices(thinned, rc, keep_turns=1) == frozenset({0, 1})
+    else:
+        # A history that carries no flag is read by structure: of two answers side by side
+        # the older is narration, which is the rule a host that seeds its own history has always had.
+        assert _seeded_answer_indices(thinned, rc, keep_turns=1) == frozenset({1})
+
+
+def test_a_flagged_history_reads_the_flag_not_the_neighbours() -> None:
+    rc = LoopConstants(model_context_window=49_152, compaction_keep_recent_turns=2)
+    narration = _assistant(_text("NARRATION", 300, rc), seeded=True)
+    answer = _flagged(_assistant(_text("ANSWER-0", 300, rc), seeded=True))
+    unflagged_text = _assistant(_text("ANSWER-1", 300, rc), seeded=True)
+    history = [_user("question", seeded=True), narration, unflagged_text, answer, _user("next", seeded=True)]
+
+    assert _seeded_answer_indices(history, rc) == frozenset({3})
+    # A flag on a message that is not seeded, or that is not an assistant's text, decides nothing.
+    own = _flagged(_assistant(_text("ANSWER-2", 300, rc), seeded=False))
+    assert _seeded_answer_indices([*history, own], rc) == frozenset({3})
+    call = _round("c", "m", 10, rc, seeded=True)[0]
+    assert _seeded_answer_indices([*history, _flagged(call)], rc) == frozenset({3})
+
+
+def test_narration_the_seed_marked_in_a_turn_without_an_answer_is_not_an_answer() -> None:
+    """A turn that ended in a tool round has no answer, and its narration is not one by being last."""
+    rc = LoopConstants(model_context_window=49_152, compaction_keep_recent_turns=2)
+    narration = _marked(_assistant(_text("NARRATION", 300, rc), seeded=True), False)
+    answer = _marked(_assistant(_text("ANSWER-0", 300, rc), seeded=True), True)
+    # In the words form the call and its result are gone and only the narration stands before the next user message.
+    unanswered = [_user("q1", seeded=True), narration, _user("the task", seeded=False)]
+    assert _seeded_answer_indices(unanswered, rc) == frozenset()
+    # The same words without the mark read as an answer by structure, which is what a host's own seed has always had.
+    bare = [_user("q1", seeded=True), _assistant(_text("NARRATION", 300, rc), seeded=True), _user("the task", seeded=False)]
+    assert _seeded_answer_indices(bare, rc) == frozenset({1})
+    # A marked answer in another turn is kept either way.
+    both = [*unanswered[:2], _user("q2", seeded=True), answer, _user("the task", seeded=False)]
+    assert _seeded_answer_indices(both, rc) == frozenset({3})
+    # A mark on something that is not an assistant's text does not make the turn a marked one.
+    call = _round("c", "m", 10, rc, seeded=True)[0]
+    stray = [_user("q1", seeded=True), _marked(call, False), _assistant(_text("TEXT", 300, rc), seeded=True), _user("t", seeded=False)]
+    assert _seeded_answer_indices(stray, rc) == frozenset({2})
+
+
+def test_untagged_history_is_read_by_structure_as_it_always_was() -> None:
+    rc = LoopConstants(model_context_window=49_152, compaction_keep_recent_turns=2)
+    call, result = _round("c", "m", 50, rc, seeded=True)
+    history = [
+        _user("q", seeded=True),
+        _assistant(_text("NARRATION", 200, rc), seeded=True),
+        call,
+        result,
+        _assistant(_text("ANSWER-0", 200, rc), seeded=True),
+        _assistant(_text("ANSWER-1", 200, rc), seeded=True),
+    ]
+    # Two text-only messages in a row: the first is followed by another seeded message, so it is narration.
+    assert _seeded_answer_indices(history, rc) == frozenset({5})
+    # An assistant text last in the history, and one before a user message, close their turn.
+    assert _seeded_answer_indices([*history, _user("next", seeded=True)], rc) == frozenset({5})
+    assert _seeded_answer_indices([*history[:5], _user("next", seeded=True)], rc) == frozenset({4})
+    assert _seeded_answer_indices(history[:2], rc) == frozenset({1})
+    # The next message is not seeded: the message before it is read as the answer.
+    assert _seeded_answer_indices([*history[:5], _user("the task", seeded=False)], rc) == frozenset({4})
+
+
+def test_a_flag_decides_in_its_own_turn_and_structure_in_the_others() -> None:
+    """A host that adds its own seeded messages next to a core seed keeps their protection."""
+    rc = LoopConstants(model_context_window=49_152, compaction_keep_recent_turns=2)
+    call, result = _round("c", "m", 50, rc, seeded=True)
+    history = [
+        # a host-seeded turn, no flag: read by structure
+        _user("host question", seeded=True),
+        _assistant(_text("HOST-NARRATION", 200, rc), seeded=True),
+        _assistant(_text("ANSWER-HOST", 200, rc), seeded=True),
+        # a turn the core seed flagged: the flag decides, the neighbour does not
+        _user("core question", seeded=True),
+        _assistant(_text("CORE-NARRATION", 200, rc), seeded=True),
+        call,
+        result,
+        _flagged(_assistant(_text("ANSWER-CORE", 200, rc), seeded=True)),
+        _assistant(_text("CORE-UNFLAGGED", 200, rc), seeded=True),
+        _user("the task", seeded=False),
+    ]
+    assert _seeded_answer_indices(history, rc) == frozenset({2, 7})
+    # A flagged turn is not a switch for the whole history: the same host turn read alone gives the same answer.
+    assert _seeded_answer_indices(history[:3], rc) == frozenset({2})
+    # A compaction record where the second question stood does not start a turn: the two turns are one,
+    # and its flag decides for both (the limit of reading a turn as a unit).
+    record = Message(
+        role=MessageRole.user,
+        content_blocks=[TextBlock(text="<compacted-turn>digest</compacted-turn>")],
+        metadata={**_SEED, COMPACTION_SUMMARY_METADATA_KEY: True},
+    )
+    merged = [*history[:3], record, *history[4:]]
+    assert _seeded_answer_indices(merged, rc) == frozenset({7})
+
+
+def test_an_answer_that_does_not_fit_is_skipped_and_older_smaller_ones_are_tried() -> None:
+    rc = LoopConstants(model_context_window=49_152, compaction_keep_recent_turns=2)
+    sizes = [700, 3_400, 2_500, 800]
+    history: list[Message] = []
+    for n, size in enumerate(sizes):
+        history.append(_user(f"q{n}", seeded=True))
+        history.append(_flagged(_assistant(_text(f"ANSWER-{n}", size, rc), seeded=True)))
+    answers = _answer_rows(history)
+    cost = [estimate_message_tokens(history[i], rc) for i in answers]
+    # Room for the newest, then the 2.5k answer does not fit, the 3.4k one does not either, the oldest does.
+    room = cost[3] + cost[0] + 200
+    assert cost[2] > room - cost[3] and cost[1] > room - cost[3]
+
+    assert _seeded_answer_indices(history, rc, budget_tokens=room) == frozenset({answers[3], answers[0]})
+    # What stays the case: the newest are tried first, and none is kept past the room.
+    assert _seeded_answer_indices(history, rc, budget_tokens=cost[3]) == frozenset({answers[3]})
+    assert cost[0] < cost[3]
+    assert _seeded_answer_indices(history, rc, budget_tokens=cost[3] - 1) == frozenset({answers[0]})
+    assert _seeded_answer_indices(history, rc, budget_tokens=0) == frozenset()
 
 
 @pytest.mark.asyncio

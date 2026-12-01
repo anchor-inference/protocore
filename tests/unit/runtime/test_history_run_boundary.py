@@ -736,6 +736,9 @@ _WHOLE_HISTORY_BY_DESIGN: dict[str, _Declaration] = {
     "protocore/runtime/context/session_seed.py::_known_positions": _whole(
         "reads the positions of the stored turns it is handed, in order"
     ),
+    "protocore/runtime/context/session_seed.py::_flag_answers": _whole(
+        "flags the answers of the one carried turn it is handed"
+    ),
     "protocore/runtime/context/session_seed.py::_tag_masked_form": _whole(
         "tags the one carried turn it is handed"
     ),
