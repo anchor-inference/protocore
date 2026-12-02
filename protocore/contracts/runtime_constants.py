@@ -2735,6 +2735,43 @@ class LoopConstants(BaseModel):
             "after lowering reasoning effort. Deep mode remains unchanged."
         ),
     )
+    reasoning_only_stream_cut_ratio: float = Field(
+        default=0.0,
+        ge=0.0,
+        lt=1.0,
+        description=(
+            "Stop reading a model message once it has streamed "
+            "floor(ratio x the request's max_tokens) reasoning tokens with no "
+            "answer text and no tool call and goes on reasoning, and recover "
+            "it as a reasoning-only length cut there instead of at the output "
+            "cap. The reasoning that reaches the limit is read into the "
+            "message; the stream stops at the next reasoning delta, so an "
+            "answer or a tool call that follows it is read as usual, as is "
+            "one that begins in the same provider chunk as a reasoning delta "
+            "(ProviderDelta.answer_follows). The tokens are the run's own "
+            "character-based estimate of the reasoning text, "
+            "not the provider's count; it can differ from the provider's by "
+            "20-30 % either way depending on the language of the reasoning, "
+            "so the same ratio cuts Russian or CJK reasoning at a different "
+            "real length than English. The provider request is closed and "
+            "the round is retried with the next control change of the "
+            "reasoning-only recovery (``reasoning_length_cut_retries``, "
+            "``reasoning_length_cut_disable_thinking``): effort lowered, then "
+            "thinking off. Unlike a cut at the output cap, no "
+            "``reasoning_length_cut_nudge_text`` is appended, because the "
+            "message did not reach its limit, and a cut at the cap later in "
+            "the same message gets none either: the nudge goes only with a "
+            "first retry made at the cap. A message is only watched when "
+            "that recovery would retry it: thinking is on for the request, "
+            "the run is not in deep mode, it is not forcing its terminal "
+            "call, a retry is left and it has a control to change. Once any "
+            "answer text or tool call has started the message is read to its "
+            "end, however long it reasoned. A ratio whose limit is a handful "
+            "of tokens cuts nearly every reasoning message at its second "
+            "reasoning delta; a limit below one token watches nothing. 0 "
+            "(the default) reads every message to its end."
+        ),
+    )
 
  # ----- Death-spiral guard -----
     skip_terminal_hooks_on_llm_error: bool = Field(

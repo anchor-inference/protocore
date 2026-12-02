@@ -6,6 +6,66 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **A message that only reasons can be recovered at a reasoning limit, not at
+  the output cap.** A model can fill a whole call's output cap with reasoning
+  and write neither an answer nor a tool call; the round was then discarded and
+  retried by the reasoning-only recovery, after a minute of generation nobody
+  reads. `reasoning_only_stream_cut_ratio` (default 0, off; above 0 and below
+  1 when set) stops reading such a message once it has streamed
+  `floor(ratio × max_tokens)` reasoning tokens, `max_tokens` being the
+  request's output cap, with no answer text and no tool call, and goes on
+  reasoning: the reasoning that reaches the limit is read into the message,
+  and the stream stops at the next reasoning delta, so an answer or a tool
+  call that follows a large reasoning chunk is read as usual, and so is one
+  that begins in the same provider chunk as the end of the reasoning (see
+  `ProviderDelta.answer_follows` below). A ratio whose limit is a handful of
+  tokens cuts nearly every reasoning message at its second reasoning delta.
+  The tokens are the run's character-based estimate, which differs from the
+  provider's count by the language of the reasoning. The provider request is closed as a stream
+  cut, so an adapter that keeps a spend ledger settles the call at what was
+  written, and the round is retried with the recovery's next control change
+  (effort lowered, then thinking off) and its retry limit. The
+  `reasoning_length_cut_nudge_text` note is not appended after such a cut: it
+  says the output limit was reached, which is only true at the cap, and a
+  cut at the cap later in the same message gets none either, since the nudge
+  goes only with a first retry made at the cap. A message
+  is watched only when that recovery would retry it (thinking on for the
+  request, not deep mode, no forced terminal call, a retry left with a control
+  to change). The first answer text or tool-call frame stands the watch down
+  for the rest of the message. The cut message's `response_received` and
+  `turn_end` payloads carry `stream_cut: true` and
+  `stream_cut_reason: "reasoning_only"`, as does the
+  `reasoning_length_cut_retry` state change. A cut is logged as
+  `DIAG query.reasoning_only_stream.cut` with the round, the control change,
+  the reasoning characters and estimated tokens, the limit, the ratio and the
+  request's `max_tokens`; its estimated usage, when the run charges one, as
+  `DIAG query.reasoning_only_stream.estimated_usage`, and the charge includes
+  the reasoning delta past the limit.
+- `ProviderDelta.answer_follows` marks a thinking delta whose provider chunk
+  also carries answer text, a tool-call fragment or the server's finish
+  reason. The OpenAI-compatible provider sets it when one chunk ends the
+  reasoning and begins the answer, as a reasoning parser under speculative
+  decoding does, or ends the message, and the loop reads the message as no
+  longer reasoning alone from that delta on. A host with its own stream parser
+  sets it the same way, or the reasoning-only cut can stop such a message
+  between its reasoning and its answer.
+- `StreamCutNotice.finish_reason` says how the loop finishes a message it cut
+  (`tool_use` for the tool-call cut, `length` for the reasoning-only cut). The
+  OpenAI-compatible provider puts it on the new `SpendSettlement.finish_reason`
+  of a cut call the server never finished.
+- `TurnContext.stream_cut_reason` tells a turn policy that the run itself
+  stopped reading the round, and why (`STREAM_CUT_REASONING_ONLY`). It is
+  `None` for a round read to its end and for one cut by the tool-call watch.
+
+### Changed
+
+- `ReasoningCutEvent`, the event factory `EmptyModelTurnPolicy` takes, gets a
+  fifth argument: why the run cut the round short (`STREAM_CUT_REASONING_ONLY`),
+  or `None` when the output cap did. A host that builds the policy itself
+  passes a factory that takes it.
+
 ## [2.0.0b8] - 2026-12-01
 
 ### Fixed

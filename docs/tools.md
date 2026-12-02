@@ -935,6 +935,22 @@ the server reported or, before the server reported any, with its own estimate
 releasing it as a call that reported nothing; a stream closed for any other
 reason (a cancel, a retry after a stall) is released as before.
 
+The run cuts a stream for one other reason: a message that has only reasoned,
+up to `reasoning_only_stream_cut_ratio` of its output cap, and goes on
+reasoning (see
+[`runtime-constants.md`](runtime-constants.md)). Its `response_received` and
+`turn_end` payloads read `finish_reason: "length"` and carry `stream_cut: true`
+with `stream_cut_reason: "reasoning_only"`, which tells it apart from the server's
+own length finish; the tool-call cut carries no `stream_cut_reason`. Such a
+message ends no `message_stop`: it is retried, as a reasoning-only message the
+output cap cut is, and the `reasoning_length_cut_retry` state change carries the
+same `stream_cut_reason`. Its call is settled the same way, with
+`finish_reason: "length"` on the settlement when the server sent no finish. It
+is logged as `DIAG query.reasoning_only_stream.cut` (the round, the control
+change the retry makes, the reasoning characters and estimated tokens, the
+limit, the ratio and the request's `max_tokens`), and its estimated usage as
+`DIAG query.reasoning_only_stream.estimated_usage`.
+
 A cut is logged as a warning (`DIAG query.tool_call_stream.cut`) and announced
 as a `tool_call_stream_cut` event: `kept` (the calls the message keeps), `room`
 (how many of them the admission runs), `max_tool_calls_per_turn` and

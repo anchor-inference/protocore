@@ -185,9 +185,25 @@ class StreamAssembler:
             # ``reasoning_content`` (DeepSeek, vLLM's reasoning parsers) and
             # ``reasoning`` (OpenRouter, newer vLLM) carry the same thing.
             reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+            content = delta.get("content")
+            calls = delta.get("tool_calls") or ()
             if isinstance(reasoning, str) and reasoning:
                 self._generated.append(reasoning)
-                out.append(ProviderDelta(kind=ProviderDeltaKind.thinking, content=reasoning))
+                # The same chunk may also begin the answer or end the message;
+                # its thinking half says so, since the loop reads one delta at
+                # a time.
+                answer_follows = (
+                    (isinstance(content, str) and bool(content))
+                    or any(isinstance(call, dict) for call in calls)
+                    or bool(choice.get("finish_reason"))
+                )
+                out.append(
+                    ProviderDelta(
+                        kind=ProviderDeltaKind.thinking,
+                        content=reasoning,
+                        answer_follows=answer_follows,
+                    )
+                )
                 spoke = True
             details = delta.get("reasoning_details")
             if isinstance(details, list) and details:
@@ -195,7 +211,6 @@ class StreamAssembler:
                 if self.keep_reasoning_details:
                     # Whole entries, one per finished reasoning item: nothing to merge.
                     self.reasoning_details.extend(item for item in details if isinstance(item, dict))
-            content = delta.get("content")
             if isinstance(content, str) and content:
                 self._generated.append(content)
                 shown = self._guard.feed(content) if self._guard is not None else content
@@ -206,7 +221,7 @@ class StreamAssembler:
                     # delta a long held block would read as a stalled stream.
                     out.append(ProviderDelta(kind=ProviderDeltaKind.progress))
                 spoke = True
-            for call in delta.get("tool_calls") or ():
+            for call in calls:
                 if isinstance(call, dict):
                     out.extend(self._tool_call_fragment(call))
                     spoke = True

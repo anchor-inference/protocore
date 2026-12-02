@@ -167,6 +167,19 @@ requests of one conversation reach the machine that holds its cache.
 text and thinking as they arrive, tool calls as they assemble, then a
 `tool_use_stop` per call, `usage`, and `finish`.
 
+- **Reasoning and answer in one chunk.** A chunk that carries reasoning and
+  also answer text or a tool-call fragment yields its thinking delta first,
+  with `answer_follows=True`, then the text or the call. Servers send such a
+  chunk where the reasoning ends inside one step: a vLLM reasoning parser
+  under speculative decoding, a gateway that flushes on a timer. The loop
+  reads the message as having begun to answer from that delta, so
+  `reasoning_only_stream_cut_ratio` never stops the stream between the two
+  halves. A chunk that carries reasoning and the server's finish reason is
+  marked the same way: the message ends there, and cutting it would only
+  replace the server's own ending. This is part of the delta contract: a host
+  that parses its provider's stream itself sets `answer_follows` the same way,
+  and a parser that leaves it `False` on such a chunk lets the loop cut a
+  message whose answer had begun.
 - **Liveness.** An SSE comment, a role-only chunk and an empty delta each
   yield a `progress` delta. The core's idle watchdog counts from the last
   delta; without these a model that thinks silently was cut as a dead stream.
@@ -321,7 +334,10 @@ provider = OpenAICompatibleProvider(spec, admission=DailyCap(), pricing=prices.g
   the server reported, or before it reported any with the adapter's estimate
   of the prompt and of the output written, `complete=False` and
   `estimated=True` (the usage observer gets `estimated=True` as well; the usage
-  values stay numbers). What was settled is recorded on the notice. The loop
+  values stay numbers). When the server sent no finish, the settlement's
+  `finish_reason` is the notice's: how the loop finishes the message it cut,
+  `tool_use` for a cut past the calls that run, `length` for a message that had
+  only reasoned. What was settled is recorded on the notice. The loop
   adopts usage the server reported, so the run and the provider's ledger hold
   the same numbers; an estimate it does not adopt: the run is charged the
   loop's own estimate of the message, and the provider's ledger keeps the

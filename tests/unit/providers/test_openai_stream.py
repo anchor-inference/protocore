@@ -15,6 +15,7 @@ from protocore.providers.openai_compat import (
     normalize_usage,
 )
 from protocore.providers.openai_compat.stream import map_finish, sse_events
+from protocore.providers.text_tool_calls import DSML
 
 from ._openai_support import (
     FakeServer,
@@ -247,6 +248,72 @@ async def test_a_finish_reason_without_done_still_ends_the_turn() -> None:
     body = chunk_stream({"choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": "stop"}]}, done=False)
     deltas = await collect(provider(FakeServer(sse_response(body))).stream_with_tools(user_request()))
     assert [delta.finish_reason for delta in deltas if delta.kind is K.finish] == [map_finish("stop")]
+
+
+@pytest.mark.parametrize(
+    ("delta", "follows"),
+    [
+        ({"reasoning_content": "done."}, False),
+        ({"reasoning_content": "done.", "content": ""}, False),
+        ({"reasoning_content": "done.", "content": None}, False),
+        ({"reasoning_content": "done.", "content": "The answer"}, True),
+        ({"reasoning": "done.", "content": "\n"}, True),
+        ({"reasoning_content": "done.", "tool_calls": [{"index": 0}]}, True),
+        ({"reasoning_content": "done.", "tool_calls": [{"index": 0, "function": {"arguments": ""}}]}, True),
+        (
+            {
+                "reasoning_content": "ok.",
+                "tool_calls": [{"index": 0, "id": "a", "function": {"name": "Read", "arguments": "{}"}}],
+            },
+            True,
+        ),
+    ],
+)
+def test_a_chunk_that_ends_the_reasoning_and_begins_the_answer_says_so(
+    delta: dict[str, object], follows: bool
+) -> None:
+    # One chunk, two halves: the thinking delta comes first and tells the loop
+    # that the answer begins in the same chunk.
+    deltas = StreamAssembler().feed({"choices": [{"delta": delta}]})
+    assert deltas[0].kind is K.thinking
+    assert deltas[0].answer_follows is follows
+    assert all(not d.answer_follows for d in deltas[1:])
+    if follows and len(deltas) > 1:
+        assert deltas[1].kind in (K.text, K.tool_use_start)
+
+
+@pytest.mark.parametrize("finish", ["stop", "length", "tool_calls"])
+def test_a_reasoning_chunk_that_carries_the_finish_reason_says_so(finish: str) -> None:
+    # The message ends in this chunk: the loop must not cut it, or its own
+    # ending would replace the server's.
+    assembler = StreamAssembler()
+    deltas = assembler.feed({"choices": [{"delta": {"reasoning_content": " end."}, "finish_reason": finish}]})
+    assert deltas[0].kind is K.thinking
+    assert deltas[0].answer_follows is True
+    assert assembler.finish_reason == finish
+    # A finish on a chunk without reasoning has no thinking half to mark.
+    assert all(d.kind is not K.thinking for d in assembler.feed({"choices": [{"delta": {}, "finish_reason": finish}]}))
+
+
+def test_a_reasoning_chunk_with_a_call_that_has_no_name_yet_says_so() -> None:
+    # The fragment starts a call but names none: nothing but the thinking
+    # delta is yielded, and the answer is already under way.
+    deltas = StreamAssembler().feed(
+        {"choices": [{"delta": {"reasoning_content": "ok.", "tool_calls": [{"index": 0, "id": "a"}]}}]}
+    )
+    assert [d.kind for d in deltas] == [K.thinking]
+    assert deltas[0].answer_follows is True
+
+
+def test_a_reasoning_chunk_whose_text_is_held_by_the_tool_call_guard_says_so() -> None:
+    # The text is held, so the delta after the thinking one is a progress
+    # delta, not text; the answer is under way all the same.
+    deltas = StreamAssembler(text_tool_calls=(DSML,)).feed(
+        {"choices": [{"delta": {"reasoning_content": "ok.", "content": "<\uff5cDSML\uff5ctool_calls>"}}]}
+    )
+    assert [d.kind for d in deltas] == [K.thinking, K.progress]
+    assert deltas[0].answer_follows is True
+    assert not deltas[1].answer_follows
 
 
 def test_calls_numbered_alike_are_told_apart_by_id() -> None:
