@@ -748,6 +748,7 @@ class OpenAICompatibleProvider(ILLMProvider):
         normalized: Mapping[str, Any],
         *,
         estimated: bool = False,
+        finish_reason: str | None = None,
     ) -> None:
         if reservation is None or self._admission is None:
             return
@@ -758,6 +759,7 @@ class OpenAICompatibleProvider(ILLMProvider):
             cost_usd=normalized.get("cost_usd"),
             complete=not estimated and _reported_counts(normalized),
             estimated=estimated,
+            finish_reason=finish_reason,
         )
         try:
             await self._admission.settle(reservation, settlement)
@@ -785,7 +787,8 @@ class OpenAICompatibleProvider(ILLMProvider):
         and settled as ``estimated`` and incomplete. A stream cut before any
         output is left to the release: nothing is known about it. What was
         settled is recorded on ``notice``, so the loop charges the run the
-        same numbers.
+        same numbers. When the server sent no finish, the settlement carries
+        the loop's (``notice.finish_reason``).
         """
         if ended.reported:
             return
@@ -815,7 +818,14 @@ class OpenAICompatibleProvider(ILLMProvider):
         notice.usage = dict(normalized)
         notice.estimated = estimated
         await self._observe_usage(request, "stream", raw, normalized, started, estimated=estimated)
-        await self._settle(reservation, ended, raw, normalized, estimated=estimated)
+        await self._settle(
+            reservation,
+            ended,
+            raw,
+            normalized,
+            estimated=estimated,
+            finish_reason=None if assembler.finish_reason else notice.finish_reason,
+        )
 
     async def _release_unsettled(self, reservation: str | None, ended: _SpendState) -> None:
         if reservation is None or self._admission is None or ended.settled:

@@ -278,6 +278,31 @@ what makes it bite. `recovery_redrive_backoff_base_seconds` (30),
 `recovery_overflow_redrive_max_attempts` (2) shape the re-drive delay a failed
 run reports on its terminal stop to a host deciding whether to re-drive it. See
 [`contracts.md`](contracts.md#provider-failures-and-the-runs-outcome).
+A message that reasons and writes neither an answer nor a tool call is retried
+under `reasoning_length_cut_retries` (2): first at low effort, then with
+thinking off where `reasoning_length_cut_disable_thinking` (default `true`)
+allows it. The first retry also appends `reasoning_length_cut_nudge_text`.
+`reasoning_only_stream_cut_ratio` (default `0`, off; valid values are above 0
+and below 1) makes that call earlier: once the message has streamed that
+fraction of the request's output cap in reasoning tokens (rounded down), with
+no answer text and no tool call, and goes on reasoning, the provider request is
+closed and the round is retried with the next control change only. The
+reasoning that reaches the limit is read into the message and the stream stops
+at the next reasoning delta, so a provider that sends its reasoning in one
+large chunk and then the answer keeps its answer, and so does one whose chunk
+ends the reasoning and begins the answer (`ProviderDelta.answer_follows`, see
+[`providers.md`](providers.md#the-stream)).
+No nudge is appended, because the message did not reach its limit; a cut at
+the cap later in the same message gets none either, since the nudge goes only
+with a first retry made at the cap. A ratio whose limit comes to a handful of
+tokens cuts nearly every reasoning message at its second reasoning delta, and
+one whose limit is below a token watches nothing. Deep mode
+is never watched, and neither is a message the recovery would not retry. A
+message that has begun to answer is never cut. The tokens are the run's
+character-based estimate of the reasoning text, not the provider's count: the
+estimate counts characters per script (`token_count_chars_per_token_*`), so it
+can differ from the provider's by 20–30 % either way, and the same ratio cuts
+Russian or CJK reasoning at a different real length than English reasoning.
 
 The tool-image fields are a fourth. `tool_result_image_keep` (3; `None` keeps
 every image, `0` sends none) is how many of the newest tool images a request

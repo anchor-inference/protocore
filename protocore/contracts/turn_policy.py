@@ -50,6 +50,12 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from protocore.runtime.usage import TokenUsage
 
 
+#: :attr:`TurnContext.stream_cut_reason` of a round the run stopped reading
+#: because it had only reasoned, up to ``reasoning_only_stream_cut_ratio`` of
+#: its output cap, without beginning an answer or a tool call.
+STREAM_CUT_REASONING_ONLY = "reasoning_only"
+
+
 class TurnCoordinate(StrEnum):
     """The seams of one turn at which policies are consulted.
 
@@ -279,6 +285,13 @@ class TurnContext:
     pending_tool_calls: Sequence[ToolCall] = ()
     #: How the round ended, as the provider reported it.
     finish_reason: str = ""
+    #: Why the run stopped reading the round before the provider ended it.
+    #: :data:`STREAM_CUT_REASONING_ONLY` is a round that had only reasoned; its
+    #: ``finish_reason`` reads ``length`` although the output cap was never
+    #: reached. ``None`` is either a round read to its end or one cut by the
+    #: tool-call watch (``stream_tool_call_cut_enabled``), which names no
+    #: reason; such a round finishes as ``tool_use``.
+    stream_cut_reason: str | None = None
     #: What the stream attempt raised, at the seam that answers for it.
     stream_error: BaseException | None = None
     #: How much reasoning it produced, in characters.
@@ -328,6 +341,7 @@ class ITurnPolicy(Protocol):
 
 
 __all__ = [
+    "STREAM_CUT_REASONING_ONLY",
     "ITurnPolicy",
     "ITurnState",
     "TurnContext",

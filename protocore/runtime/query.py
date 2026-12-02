@@ -135,6 +135,7 @@ from protocore.contracts.turn_context import (
     TurnContextRequest,
 )
 from protocore.contracts.turn_policy import (
+    STREAM_CUT_REASONING_ONLY,
     TurnContext,
     TurnCoordinate,
     TurnDirective,
@@ -416,19 +417,36 @@ def _append_thinking_continue_prompt(engine: QueryEngine) -> None:
     )
 
 
-def _step_reasoning_after_cut(engine: QueryEngine, round_: int) -> str | None:
-    """Apply the next bounded control change after a reasoning-only cut."""
+#: What a reasoning-only cut changes before the round is asked again.
+_REASONING_CUT_EFFORT_LOW = "reasoning_effort=low"
+_REASONING_CUT_THINKING_OFF = "thinking=off"
+
+
+def _reasoning_cut_change(engine: QueryEngine, round_: int) -> str | None:
+    """The control change a reasoning-only cut in round ``round_`` makes, or ``None``.
+
+    Reads only. :func:`_step_reasoning_after_cut` applies it, and the stream
+    watch asks it whether a cut it made would be retried at all.
+    """
     if round_ == 1 and engine.effective_reasoning_effort != "low":
-        engine._reasoning_recovery_effort = "low"
-        return "reasoning_effort=low"
+        return _REASONING_CUT_EFFORT_LOW
     if (
         engine.config.rc.reasoning_length_cut_disable_thinking
         and engine.config.run_mode != "deep"
         and engine.effective_thinking_enabled
     ):
-        engine._reasoning_recovery_thinking_enabled = False
-        return "thinking=off"
+        return _REASONING_CUT_THINKING_OFF
     return None
+
+
+def _step_reasoning_after_cut(engine: QueryEngine, round_: int) -> str | None:
+    """Apply the next bounded control change after a reasoning-only cut."""
+    change = _reasoning_cut_change(engine, round_)
+    if change == _REASONING_CUT_EFFORT_LOW:
+        engine._reasoning_recovery_effort = "low"
+    elif change == _REASONING_CUT_THINKING_OFF:
+        engine._reasoning_recovery_thinking_enabled = False
+    return change
 
 
 def _restore_reasoning_after_cut(engine: QueryEngine) -> None:
@@ -451,7 +469,11 @@ def _append_reasoning_cut_nudge(engine: QueryEngine) -> None:
 
 
 def _policy_reasoning_cut_event(
-    engine: QueryEngine, round_: int, control_change: str, reasoning_chars: int
+    engine: QueryEngine,
+    round_: int,
+    control_change: str,
+    reasoning_chars: int,
+    stream_cut_reason: str | None,
 ) -> TurnEvent:
     _logger.warning(
         "reasoning-only length cut: %s chars of reasoning and no answer; "
@@ -460,17 +482,21 @@ def _policy_reasoning_cut_event(
         round_,
         control_change,
     )
+    payload: dict[str, Any] = {
+        "from": engine.state.value,
+        "to": engine.state.value,
+        "reason": "reasoning_length_cut_retry",
+        "round": round_,
+        "changed": control_change,
+        "reasoning_content_chars": reasoning_chars,
+    }
+    if stream_cut_reason is not None:
+        # The run cut the round short of the output cap, not the server.
+        payload["stream_cut_reason"] = stream_cut_reason
     return TurnEvent(
         type=EventType.STATE_CHANGED,
         run_id=engine.config.run_id,
-        payload={
-            "from": engine.state.value,
-            "to": engine.state.value,
-            "reason": "reasoning_length_cut_retry",
-            "round": round_,
-            "changed": control_change,
-            "reasoning_content_chars": reasoning_chars,
-        },
+        payload=payload,
     )
 
 
@@ -943,6 +969,7 @@ def _turn_at(
     dispatched_tools: bool = False,
     pending_tool_calls: Sequence[ToolCall] = (),
     finish_reason: str = "",
+    stream_cut_reason: str | None = None,
     stream_error: BaseException | None = None,
     cancel_checkpoint: Callable[[], AsyncIterator[TurnEvent]] | None = None,
     stream_repeat_guard: Callable[[], tuple[str, int] | None] | None = None,
@@ -969,6 +996,7 @@ def _turn_at(
         record_partial_attempt=record_partial_attempt,
         pending_tool_calls=pending_tool_calls,
         finish_reason=finish_reason,
+        stream_cut_reason=stream_cut_reason,
         stream_error=stream_error,
     )
     if cancel_checkpoint is not None:
@@ -4111,6 +4139,7 @@ async def _stream_one_assistant_message(
             reasoning_emitted=bool(reasoning_buffer),
             reasoning_chars=len(reasoning_buffer),
             finish_reason=stream_result.finish_reason or "",
+            stream_cut_reason=stream_result.stream_cut_reason,
             tool_calls_pending=bool(pending_tool_calls),
             tool_results_ready=tool_results_ready_at is not None,
             record_partial_attempt=partial(
@@ -5156,14 +5185,20 @@ class _StreamAttemptResult:
         "narration_prefix_chars",
         "reasoning_items",
         "stream_cut",
+        "stream_cut_reason",
         "tool_calls",
     )
 
     def __init__(self) -> None:
         self.finish_reason: str | None = None
-        # The stream was stopped once its calls were past what the admission
-        # runs (:class:`_StreamCallWatch`): the message is a cut one.
+        # The run stopped reading the stream: once its calls were past what
+        # the admission runs (:class:`_StreamCallWatch`), or once it had only
+        # reasoned up to its limit (:class:`_ReasoningOnlyWatch`). The message
+        # is a cut one.
         self.stream_cut: bool = False
+        # Why, for a cut other than the tool-call one, which carries none:
+        # ``STREAM_CUT_REASONING_ONLY`` for the reasoning-only watch.
+        self.stream_cut_reason: str | None = None
         self.tool_calls: list[ToolCall] = []
         self._text_fragments: list[str] = []
         self._reasoning_fragments: list[str] = []
@@ -5595,6 +5630,7 @@ async def _drive_one_stream(
         request, rc
     )
     call_watch = _StreamCallWatch.for_stream(engine) if call_cut else None
+    reasoning_watch = _ReasoningOnlyWatch.for_stream(engine, request)
     upstream = engine.llm.stream_with_tools(
         request if call_watch is None else call_watch.request(request)
     )
@@ -5702,6 +5738,11 @@ async def _drive_one_stream(
         if call_watch is not None and call_watch.cut and not call_watch.finishing(delta):
             # The model is still writing: everything from here on is past what
             # the admission runs, so nothing more is read.
+            break
+        if reasoning_watch is not None and reasoning_watch.stops_at(delta):
+            # Reasoned to the limit, and still reasoning, without beginning an
+            # answer or a call: the round goes to the reasoning-only recovery
+            # now, not at the cap.
             break
         delta = call_ids.assign(delta)
 
@@ -6027,7 +6068,7 @@ async def _drive_one_stream(
     if call_watch is not None and call_watch.cut:
         # Closed as a cut, so a provider that keeps a spend ledger settles the
         # call instead of releasing it, and says what it settled.
-        notice = StreamCutNotice()
+        notice = StreamCutNotice(finish_reason="tool_use")
         with closing_as_stream_cut(notice):
             await _close_provider_streams(deltas, watched_stream, provider_stream)
         if result.finish_reason is None:
@@ -6041,7 +6082,32 @@ async def _drive_one_stream(
                 notice,
                 prompt_tokens=fitted.estimate,
                 unread=call_watch.unread_text(),
+                kind="tool_call_stream",
             )
+    if reasoning_watch is not None and reasoning_watch.cut:
+        # Closed as a cut for the same reason: the call is settled at what was
+        # written, not released as one that reported nothing. It finishes as a
+        # reasoning-only round cut short of its answer, which is what the
+        # output cap would have made of it, and is marked as the run's cut so
+        # neither a host nor the recovery takes it for the cap.
+        notice = StreamCutNotice(finish_reason="length")
+        with closing_as_stream_cut(notice):
+            await _close_provider_streams(deltas, watched_stream, provider_stream)
+        result.finish_reason = notice.finish_reason
+        result.stream_cut = True
+        result.stream_cut_reason = STREAM_CUT_REASONING_ONLY
+        if not usage_read:
+            # The reasoning delta past the limit was generated too, though the
+            # loop never read it into the message.
+            _charge_cut_stream_usage(
+                engine,
+                result,
+                notice,
+                prompt_tokens=fitted.estimate,
+                unread=reasoning_watch.unread,
+                kind="reasoning_only_stream",
+            )
+        reasoning_watch.log_cut()
 
     # Close a still-open content block on EVERY non-``finish`` exit. The
     # ``finish``-delta branch above closes its block inline before breaking;
@@ -6273,6 +6339,184 @@ class _StreamCallWatch:
         )
 
 
+def _reasoning_cut_retries(engine: QueryEngine) -> bool:
+    """Whether a reasoning-only cut of the message about to stream would be retried.
+
+    The question :class:`EmptyModelTurnPolicy` answers for a cut: a retry is
+    left (``reasoning_length_cut_retries``) and it has a control to change. A
+    cut it would not retry winds the run down instead, and that is not a
+    recovery to bring forward.
+    """
+    round_ = engine._reasoning_length_cut_count + 1
+    if round_ > engine.config.rc.reasoning_length_cut_retries:
+        return False
+    return _reasoning_cut_change(engine, round_) is not None
+
+
+class _ReasoningOnlyWatch:
+    """Stops reading a message that has only reasoned, once it has reasoned enough.
+
+    A model can spend a whole call's output cap reasoning and write neither an
+    answer nor a tool call; the round is then discarded and asked again with the
+    reasoning-only recovery. The watch makes that call at
+    ``reasoning_only_stream_cut_ratio`` of the request's output cap instead of
+    at the cap: once that many reasoning tokens have streamed with no answer
+    text and no tool call, the next reasoning delta stops the stream, and the
+    round is recovered as a reasoning-only length cut. The delta that reaches
+    the limit is read into the message like any other, so the cut round always
+    carries reasoning, and the stream is stopped only when the model goes on
+    reasoning past the limit: a provider that sends its reasoning in one large
+    chunk and then the answer keeps its answer. The first answer text or
+    tool-call frame stands the watch down for the rest of the message, and so
+    does a reasoning delta whose chunk also begins the answer
+    (:attr:`~protocore.contracts.llm.ProviderDelta.answer_follows`), so a
+    message that has begun to answer is never cut, however long it reasoned
+    first.
+
+    Tokens are the run's estimate of the reasoning text
+    (:func:`~protocore.runtime.token_counting.estimate_tokens`), which counts
+    characters per script and so differs from the provider's count by the
+    language of the reasoning. The text is estimated whole, and only once
+    enough characters have arrived that the limit could have been reached at
+    the densest chars-per-token ratio the run knows, so a long stream is
+    estimated a handful of times, not per delta.
+    """
+
+    __slots__ = (
+        "_chars",
+        "_engine",
+        "_fragments",
+        "_limit",
+        "_max_tokens",
+        "_min_chars_per_token",
+        "_next_check",
+        "_tokens",
+        "answering",
+        "cut",
+        "reached",
+        "unread",
+    )
+
+    def __init__(self, engine: QueryEngine, limit: int, max_tokens: int) -> None:
+        rc = engine.config.rc
+        self._engine = engine
+        self._limit = limit
+        self._max_tokens = max_tokens
+        self._min_chars_per_token = min(
+            rc.token_count_chars_per_token_latin,
+            rc.token_count_chars_per_token_cyrillic,
+            rc.token_count_chars_per_token_cyrillic_json_escape,
+            rc.token_count_chars_per_token_cjk,
+            rc.token_count_chars_per_token_json_struct,
+        )
+        self._fragments: list[str] = []
+        self._chars = 0
+        self._tokens = 0
+        self._next_check = self._chars_for(limit)
+        self.answering = False
+        # The reasoning read so far has reached the limit: the next reasoning
+        # delta, unless an answer or a call comes first, stops the stream.
+        self.reached = False
+        self.cut = False
+        # The reasoning the delta past the limit carried: generated, but never
+        # read into the message.
+        self.unread = ""
+
+    @classmethod
+    def for_stream(
+        cls, engine: QueryEngine, request: LLMRequest
+    ) -> _ReasoningOnlyWatch | None:
+        """A watch for the message ``request`` asks for, or ``None`` when it is read to its end.
+
+        Only a message the reasoning-only recovery would retry is watched: one
+        that reasons, outside deep mode (where long reasoning is what was asked
+        for) and outside a forced terminal call (whose empty rounds are retried
+        by the forcing, on its own budget).
+        """
+        ratio = engine.config.rc.reasoning_only_stream_cut_ratio
+        if ratio <= 0:
+            return None
+        if engine.config.run_mode == "deep":
+            return None
+        limit = int(ratio * request.max_tokens)
+        if limit <= 0 or limit >= request.max_tokens:
+            return None
+        if request.extra.get("enable_thinking") is not True:
+            return None
+        if _forced_terminal.request_mode(engine) is not None:
+            return None
+        if not _reasoning_cut_retries(engine):
+            return None
+        return cls(engine, limit, request.max_tokens)
+
+    def _chars_for(self, tokens: int) -> int:
+        """The fewest characters that could estimate to ``tokens`` more tokens."""
+        return int(max(0, tokens - 1) * self._min_chars_per_token)
+
+    def stops_at(self, delta: ProviderDelta) -> bool:
+        """Read ``delta``; ``True`` when the stream is to be stopped before it.
+
+        That is a reasoning delta arriving once the reasoning already read has
+        reached the limit, with still no answer text and no tool call. A
+        reasoning delta whose chunk also begins the answer is the answer
+        beginning: it is read, and so is the rest of the message.
+        """
+        if self.answering:
+            return False
+        kind = delta.kind
+        if kind in (
+            ProviderDeltaKind.tool_use_start,
+            ProviderDeltaKind.tool_use_input,
+            ProviderDeltaKind.tool_use_stop,
+        ) or (kind is ProviderDeltaKind.text and delta.content):
+            self.answering = True
+            return False
+        if kind is not ProviderDeltaKind.thinking or not delta.content:
+            return False
+        if delta.answer_follows:
+            self.answering = True
+            return False
+        if self.reached:
+            self.cut = True
+            self.unread = delta.content
+            return True
+        self._fragments.append(delta.content)
+        self._chars += len(delta.content)
+        if self._chars < self._next_check:
+            return False
+        self._tokens = _estimate_tokens("".join(self._fragments), self._engine.config.rc)
+        if self._tokens >= self._limit:
+            self.reached = True
+            return False
+        self._next_check = self._chars + self._chars_for(self._limit - self._tokens)
+        return False
+
+    def log_cut(self) -> None:
+        """Log the cut with what it was made on and what the retry will change.
+
+        The reasoning counts are those of the reasoning read into the message,
+        up to and including the delta that reached the limit. The round and the
+        change are the ones the reasoning-only recovery is about to make of
+        this cut.
+        """
+        engine = self._engine
+        round_ = engine._reasoning_length_cut_count + 1
+        _logger.warning(
+            "DIAG query.reasoning_only_stream.cut run=%s turn=%s round=%d "
+            "change=%s reasoning_tokens=%d reasoning_chars=%d limit=%d "
+            "ratio=%s max_tokens=%d",
+            engine.config.run_id,
+            engine.turn_id(),
+            round_,
+            _reasoning_cut_change(engine, round_),
+            self._tokens,
+            self._chars,
+            self._limit,
+            engine.config.rc.reasoning_only_stream_cut_ratio,
+            self._max_tokens,
+        )
+
+
 def _charge_cut_stream_usage(
     engine: QueryEngine,
     result: _StreamAttemptResult,
@@ -6280,8 +6524,12 @@ def _charge_cut_stream_usage(
     *,
     prompt_tokens: int,
     unread: str,
+    kind: str,
 ) -> None:
     """Charge a stream cut before its usage was read.
+
+    ``kind`` names the cut in the log line of an estimate
+    (``tool_call_stream`` or ``reasoning_only_stream``).
 
     The output written up to the cut was generated, and is billed, whether or
     not the provider got as far as reporting it. When the provider had the
@@ -6329,8 +6577,9 @@ def _charge_cut_stream_usage(
         engine, input_tokens=prompt_tokens, output_tokens=output_tokens
     )
     _logger.warning(
-        "DIAG query.tool_call_stream.estimated_usage run=%s turn=%s "
+        "DIAG query.%s.estimated_usage run=%s turn=%s "
         "input_tokens=%d output_tokens=%d",
+        kind,
         engine.config.run_id,
         engine.turn_id(),
         prompt_tokens,
@@ -12240,10 +12489,15 @@ def _with_stream_cut(
     The finish reason stays the provider's when the stream got as far as
     sending one, so a length finish is still a length finish; a cut made while
     the model was still writing reads ``tool_use``, and this mark is what says
-    the runtime ended it. A message read to its end carries no mark at all.
+    the runtime ended it. A message cut because it had only reasoned reads
+    ``length`` and carries ``stream_cut_reason`` too
+    (``STREAM_CUT_REASONING_ONLY``), so it is not taken for the output cap. A
+    message read to its end carries no mark at all.
     """
     if result.stream_cut:
         payload["stream_cut"] = True
+        if result.stream_cut_reason is not None:
+            payload["stream_cut_reason"] = result.stream_cut_reason
     return payload
 
 

@@ -2,7 +2,9 @@
 
 Reasoning-only rounds cut by the output cap are retried without retaining the
 incomplete reasoning: effort is lowered, then thinking is disabled when the run
-mode permits it. A reasoning-only round the model ended itself is given the
+mode permits it. A reasoning-only round the run itself stopped reading short of
+the cap is retried the same way, without the note that says the limit was
+reached. A reasoning-only round the model ended itself is given the
 reasoning back plus a short prompt to continue. A round with nothing at all,
 arriving straight after tool results, is a model treating the tool result as
 the last word: it is handed an API-valid pair — an empty assistant turn so the
@@ -30,6 +32,7 @@ from typing import Any
 
 from protocore.contracts.llm import LLMProviderError
 from protocore.contracts.turn_policy import (
+    STREAM_CUT_REASONING_ONLY,
     TurnContext,
     TurnCoordinate,
     TurnDirective,
@@ -53,7 +56,10 @@ from protocore.runtime.turn_policies.run_ceilings import (
 ContinuePromptEvent = Callable[[Any, int, int], TurnEvent]
 ReasoningCutStep = Callable[[Any, int], str | None]
 ReasoningCutRestore = Callable[[Any], None]
-ReasoningCutEvent = Callable[[Any, int, str, int], TurnEvent]
+#: The event that says a reasoning-only cut is retried: the round, the control
+#: change, the reasoning produced, and why the run cut the round short (``None``
+#: when the output cap did).
+ReasoningCutEvent = Callable[[Any, int, str, int, str | None], TurnEvent]
 
 
 class EmptyModelTurnPolicy:
@@ -213,13 +219,23 @@ class EmptyModelTurnPolicy:
         if round_ <= engine.rc.reasoning_length_cut_retries:
             control_change = self._reasoning_cut_step(engine, round_)
             if control_change is not None:
-                if round_ == 1:
+                # The nudge tells the model it reached its output limit, which
+                # is only true at the cap. A round the run cut short of it is
+                # retried on the control change alone.
+                if (
+                    round_ == 1
+                    and turn.stream_cut_reason != STREAM_CUT_REASONING_ONLY
+                ):
                     self._append_reasoning_cut_nudge(engine)
                 turn.outcome.directive = TurnDirective.restart_turn
                 turn.outcome.rebuild_context = True
                 turn.outcome.reason = "reasoning_length_cut_retry"
                 yield self._reasoning_cut_event(
-                    engine, round_, control_change, turn.reasoning_chars
+                    engine,
+                    round_,
+                    control_change,
+                    turn.reasoning_chars,
+                    turn.stream_cut_reason,
                 )
                 return
         self._reasoning_cut_restore(engine)

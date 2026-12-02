@@ -162,6 +162,11 @@ class SpendSettlement:
     were past what would run) is settled incomplete too, with ``estimated``
     set, ``raw`` empty and the adapter's estimate of the prompt and of the
     output written so far in ``usage``, which stays numbers only.
+
+    ``finish_reason`` is set only on a stream the loop cut before the server
+    sent its finish: it is how the loop finished the message
+    (``StreamCutNotice.finish_reason``), ``tool_use`` for a cut past the
+    calls that run and ``length`` for a message that had only reasoned.
     """
 
     usage: Mapping[str, Any]
@@ -169,6 +174,7 @@ class SpendSettlement:
     cost_usd: float | None = None
     complete: bool = True
     estimated: bool = False
+    finish_reason: str | None = None
 
 
 class SpendEnd(StrEnum):

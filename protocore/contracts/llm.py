@@ -579,6 +579,18 @@ class ProviderDelta(BaseModel):
     the item is complete. A stream that never finishes keeps none, which is
     right: a partial turn is not one the provider can resume from."""
 
+    answer_follows: bool = False
+    """Set ``True`` on a ``thinking`` delta whose provider chunk also carries
+    answer text or a tool-call fragment, which the adapter yields right after
+    it, or the server's finish reason, which ends the message there. Some
+    servers end the reasoning and begin the answer in one chunk (a reasoning
+    parser under speculative decoding, a gateway that flushes on a timer); an
+    adapter that splits such a chunk into deltas marks its thinking half. The
+    loop reads the message as no longer reasoning alone from this delta on, so
+    ``reasoning_only_stream_cut_ratio`` never stops the stream between the two
+    halves, nor on a chunk that ends it. Default ``False``: a chunk that
+    carries only reasoning."""
+
 
 class LLMResponse(BaseModel):
     """Final response after stream completion."""
@@ -960,11 +972,12 @@ class StreamCutNotice:
     """What a provider is told when the loop closes its stream as a stream cut.
 
     The loop stops reading a message once its tool calls are past what the
-    admission runs, and closes the stream while the model may still be
-    writing. While the loop's own task closes it, :func:`stream_cut_notice`
-    returns the notice; at any other close (a cancel, a retry after a stall,
-    the finaliser of an abandoned generator, a task another task started) it
-    returns ``None``. A provider that accounts for the cut call on that close
+    admission runs, or once it has only reasoned up to
+    ``reasoning_only_stream_cut_ratio`` of its output cap, and closes the
+    stream while the model may still be writing. While the loop's own task
+    closes it, :func:`stream_cut_notice` returns the notice; at any other close
+    (a cancel, a retry after a stall, the finaliser of an abandoned generator,
+    a task another task started) it returns ``None``. A provider that accounts for the cut call on that close
     records here the usage it accounted for: ``usage`` holds the normalised
     token counts (``input_tokens``, ``output_tokens``, ``cache_read_tokens``,
     ``cache_creation_input_tokens``), and ``estimated`` is ``True`` when the
@@ -975,10 +988,18 @@ class StreamCutNotice:
     charges the run its own estimate of the cut message, and the provider's
     ledger keeps the provider's, which may differ. A provider that records
     nothing leaves the loop to its own estimate.
+
+    ``finish_reason`` is how the loop finishes the message it cut, for a
+    provider that records a finish for the call when the server sent none:
+    ``tool_use`` when the message's tool calls were past what the admission
+    runs, ``length`` when it had only reasoned up to its limit. The
+    OpenAI-compatible provider puts it on the :class:`SpendSettlement` of a
+    call the server never finished.
     """
 
     usage: dict[str, Any] | None = None
     estimated: bool = False
+    finish_reason: str | None = None
     _closer: Any = field(default=None, init=False, repr=False, compare=False)
 
 
